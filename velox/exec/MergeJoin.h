@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string_view>
 
@@ -22,6 +23,7 @@
 
 #include "velox/exec/MergeSource.h"
 #include "velox/exec/Operator.h"
+#include "velox/exec/SpillFile.h"
 
 namespace facebook::velox::exec {
 
@@ -37,9 +39,10 @@ using FlatMapRowCopies =
 /// It works by identifying and maintaining a window of rows with key matches
 /// (leftMatch_ and rightMatch_), and outputting a cartesian product of each key
 /// match. Since keys can span multiple vectors, multiple batches from either
-/// side may need to be materialized and kept in memory. Therefore, the memory
-/// requirement is proportional to the size of the longest key match. Once all
-/// output for a particular key match is produced, the respective batches are
+/// side may need to be materialized and kept in memory. Without spilling, the
+/// memory requirement is proportional to the size of the longest key match.
+/// Buffered batches can be spilled and restored on demand, caching one restored
+/// batch per side. Once all output for a key match is produced, its batches are
 /// discarded.
 ///
 /// Output is produced outputBatchSize_ rows at a time.
@@ -76,6 +79,14 @@ class MergeJoin : public Operator {
   void finishDrain() override;
 
   void close() override;
+
+  /// Adds buffered match batches to the pool reservation. Those batches are
+  /// allocated by upstream operators, so the pool alone does not show them.
+  bool reclaimableBytes(uint64_t& reclaimableBytes) const override;
+
+  /// Spills buffered match batches and releases inactive restored batches.
+  void reclaim(uint64_t targetBytes, memory::MemoryReclaimer::Stats& stats)
+      override;
 
  private:
   // Sets up 'filter_' and related member variables.
@@ -173,13 +184,37 @@ class MergeJoin : public Operator {
   // with all join keys being the same. The set of rows may span multiple
   // batches of input.
   struct Match {
-    // One or more batches of inputs that contain rows with matching keys.
-    std::vector<RowVectorPtr> inputs;
+    // Retains an input batch or its spill files, preserving row identity when
+    // the batch is read back into a different vector.
+    struct Batch {
+      // Distinguishes rows even when spill reads allocate new vectors.
+      uint64_t id;
 
-    // Stable ids of the corresponding input batches. For right-side matches,
-    // these ids are used to construct globally unique right row ids across
-    // different key matches.
-    std::vector<uint64_t> inputBatchIds;
+      // Original batch; null after spilling.
+      RowVectorPtr input;
+
+      // Original batch size, also available while the data is on disk.
+      vector_size_t numRows;
+
+      // Retained size of 'input'. Set only when spilling is enabled.
+      uint64_t bytes{0};
+
+      // Written once and reused whenever the batch is read back.
+      SpillFiles spillFiles;
+    };
+
+    // One or more batches of inputs that contain rows with matching keys.
+    std::vector<Batch> inputs;
+
+    // Retained bytes of buffered batches that have not been spilled.
+    uint64_t bufferedBytes{0};
+
+    // Keeps the last spill read across output calls. At most one batch per
+    // side is cached, independent of the match window size.
+    RowVectorPtr restoredInput;
+
+    // Identifies the batch held in 'restoredInput'.
+    uint64_t restoredBatchId{0};
 
     // Row number in the first batch pointing to the first row with matching
     // keys. When the left side is streamed this can also be one past the last
@@ -226,8 +261,23 @@ class MergeJoin : public Operator {
   bool findEndOfMatch(
       const RowVectorPtr& input,
       const std::vector<column_index_t>& keys,
-      uint64_t inputBatchId,
       Match& match);
+
+  // Retains an input batch and accounts for it while the window grows.
+  void addInputToMatch(Match& match, const RowVectorPtr& input);
+
+  // Returns a retained batch, reading it from spill files if necessary. The
+  // reference is valid until the next matchInput() call or reclaim.
+  const RowVectorPtr& matchInput(Match& match, size_t batchIndex);
+
+  // Identifies buffered batches not used by the input or output in progress.
+  bool isInputReclaimable(const RowVectorPtr& input) const;
+
+  // Writes an input batch to disk and saves the file metadata for re-reading.
+  void spillMatchBatch(Match::Batch& batch);
+
+  // Publishes the combined size of the match windows to the arbitrator.
+  void updateBufferedBytes();
 
   // Ensures `output_` is ready to receive records via `addOutput()` or
   // `addOutputRowForLeftJoin()`. Initialize vectors using `outputBatchSize_`.
@@ -269,6 +319,7 @@ class MergeJoin : public Operator {
   bool tryAddOutputRow(
       const RowVectorPtr& leftBatch,
       vector_size_t leftRow,
+      uint64_t leftBatchId,
       const RowVectorPtr& rightBatch,
       vector_size_t rightRow,
       uint64_t rightBatchId);
@@ -502,16 +553,14 @@ class MergeJoin : public Operator {
     // the corresponding left-side row. The caller must call addMatch or
     // addMiss method for each row of output in order, starting with the first
     // row.
-    void addMatch(
-        const VectorPtr& vector,
-        vector_size_t row,
-        vector_size_t outputIndex) {
+    void
+    addMatch(uint64_t batchId, vector_size_t row, vector_size_t outputIndex) {
       matchingRows_.setValid(outputIndex, true);
 
-      if (lastVector_ != vector || lastIndex_ != row) {
+      if (lastBatchId_ != batchId || lastIndex_ != row) {
         // New left-side row.
         ++lastLeftRowNumber_;
-        lastVector_ = vector;
+        lastBatchId_ = batchId;
         lastIndex_ = row;
       }
 
@@ -532,15 +581,12 @@ class MergeJoin : public Operator {
     // first row.
     void addMiss(vector_size_t outputIndex) {
       matchingRows_.setValid(outputIndex, false);
-      resetLastVector();
+      resetLastRow();
     }
 
-    // Clear the left-side vector and index of the last added output row. The
-    // left-side vector has been fully processed and is now available for
-    // re-use, hence, need to make sure that new rows won't be confused with
-    // the old ones.
-    void resetLastVector() {
-      lastVector_.reset();
+    // Starts a new block of tracked rows after a miss or a new input batch.
+    void resetLastRow() {
+      lastBatchId_ = 0;
       lastIndex_ = -1;
     }
 
@@ -574,8 +620,8 @@ class MergeJoin : public Operator {
     }
 
     // Tests whether the resume cursor continues the last tracked outer row.
-    bool isLastMatch(const RowVectorPtr& batch, vector_size_t row) const {
-      return lastVector_ == batch && lastIndex_ == row;
+    bool isLastMatch(uint64_t batchId, vector_size_t row) const {
+      return lastBatchId_ == batchId && lastIndex_ == row;
     }
 
     // Called when all rows from the current output batch are processed and the
@@ -599,10 +645,9 @@ class MergeJoin : public Operator {
     // keys. Used in filter evaluation.
     SelectivityVector matchingRows_;
 
-    // The left-side vector and index of the last added row. Used to identify
-    // the end of a block of output rows that correspond to the same left-side
-    // row.
-    VectorPtr lastVector_{nullptr};
+    // Stable batch identity and index of the last added row. Re-reading a
+    // spilled batch must not start a new block of matches for the same row.
+    uint64_t lastBatchId_{0};
     vector_size_t lastIndex_{-1};
 
     // Synthetic numbers used to uniquely identify a left-side row. We cannot
@@ -735,10 +780,12 @@ class MergeJoin : public Operator {
   // Latest batch of input from the right side.
   RowVectorPtr rightInput_;
 
-  // Stable id of the current physical right input batch. Incremented whenever
-  // a new right batch is pulled from the source.
-  uint64_t currentRightInputBatchId_{0};
-  uint64_t nextRightInputBatchId_{1};
+  // Assigns stable identities to match batches on both sides of the join.
+  uint64_t nextMatchBatchId_{1};
+
+  // Bytes of in-memory match batches, published by updateBufferedBytes() for
+  // the arbitrator, which may read it while the driver is running.
+  std::atomic<uint64_t> bufferedBytes_{0};
 
   // Row number on the left side (input_) to process next.
   vector_size_t leftRowIndex_{0};

@@ -3892,10 +3892,23 @@ class MergeJoinNode : public AbstractJoinNode {
     return true;
   }
 
+  bool canSpill(const QueryConfig& queryConfig) const override {
+    return sortMergeJoinSpillEnabled_ && queryConfig.joinSpillEnabled();
+  }
+
+  void testingEnableSpill() {
+    sortMergeJoinSpillEnabled_ = true;
+  }
+
   /// Returns true if the merge join supports this join type, otherwise false.
   static bool isSupported(JoinType joinType);
 
   static PlanNodePtr create(const folly::dynamic& obj, void* context);
+
+ private:
+  // TODO: Use joinSpillEnabled() directly once the spill implementation is
+  // complete.
+  bool sortMergeJoinSpillEnabled_{false};
 };
 
 using MergeJoinNodePtr = std::shared_ptr<const MergeJoinNode>;

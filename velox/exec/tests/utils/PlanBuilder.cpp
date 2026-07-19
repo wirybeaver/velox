@@ -2255,7 +2255,8 @@ PlanBuilder& PlanBuilder::mergeJoin(
     const core::PlanNodePtr& build,
     const std::string& filter,
     const std::vector<std::string>& outputLayout,
-    core::JoinType joinType) {
+    core::JoinType joinType,
+    bool enableSpill) {
   VELOX_CHECK_NOT_NULL(planNode_, "MergeJoin cannot be the source node");
   VELOX_CHECK_EQ(leftKeys.size(), rightKeys.size());
 
@@ -2270,7 +2271,7 @@ PlanBuilder& PlanBuilder::mergeJoin(
   auto leftKeyFields = fields(leftType, leftKeys);
   auto rightKeyFields = fields(rightType, rightKeys);
 
-  planNode_ = std::make_shared<core::MergeJoinNode>(
+  auto join = std::make_shared<core::MergeJoinNode>(
       nextPlanNodeId(),
       joinType,
       leftKeyFields,
@@ -2279,6 +2280,10 @@ PlanBuilder& PlanBuilder::mergeJoin(
       std::move(planNode_),
       build,
       outputType);
+  if (enableSpill) {
+    join->testingEnableSpill();
+  }
+  planNode_ = std::move(join);
   VELOX_CHECK(planNode_->supportsBarrier());
   return *this;
 }

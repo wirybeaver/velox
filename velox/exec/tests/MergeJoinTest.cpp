@@ -17,8 +17,12 @@
 #include <functional>
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/exec/MergeJoinStatNames.h"
+#include "velox/exec/Operator.h"
 #include "velox/exec/PlanNodeStats.h"
+#include "velox/exec/Spill.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -124,7 +128,7 @@ class MergeJoinTest : public HiveConnectorTestBase {
                     batchId, counter, [=, this](RowSet) { return child; })));
       }
 
-      data.push_back(makeRowVector(children));
+      data.push_back(makeRowVector(row->rowType()->names(), children));
       ++batchId;
     }
 
@@ -465,6 +469,210 @@ TEST_F(MergeJoinTest, fewMatch) {
 TEST_F(MergeJoinTest, duplicateMatch) {
   testJoin<int32_t>(
       [](auto row) { return row / 2; }, [](auto row) { return row / 3; });
+}
+
+TEST_F(MergeJoinTest, spillDuplicateMatchBatches) {
+  std::vector<RowVectorPtr> leftVectors{
+      makeRowVector(
+          {"t0", "t1"},
+          {makeFlatVector<int64_t>({1, 1, 1}),
+           makeFlatVector<int64_t>({10, 11, 12})}),
+      makeRowVector(
+          {"t0", "t1"},
+          {makeFlatVector<int64_t>({1, 1, 1}),
+           makeFlatVector<int64_t>({13, 14, 15})}),
+      makeRowVector(
+          {"t0", "t1"},
+          {makeFlatVector<int64_t>({2, 3}), makeFlatVector<int64_t>({20, 30})}),
+  };
+  std::vector<RowVectorPtr> rightVectors{
+      makeRowVector(
+          {"u0", "u1"},
+          {makeFlatVector<int64_t>({1, 1}),
+           makeFlatVector<int64_t>({100, 101})}),
+      makeRowVector(
+          {"u0", "u1"},
+          {makeFlatVector<int64_t>({1, 1, 1}),
+           makeFlatVector<int64_t>({102, 103, 104})}),
+      makeRowVector(
+          {"u0", "u1"},
+          {makeFlatVector<int64_t>({2, 4}),
+           makeFlatVector<int64_t>({200, 400})}),
+  };
+
+  createDuckDbTable("t", leftVectors);
+  createDuckDbTable("u", rightVectors);
+
+  auto assertSpilled = [&](core::JoinType joinType,
+                           const std::string& filter,
+                           const std::vector<std::string>& outputLayout,
+                           const std::string& sql) {
+    SCOPED_TRACE(fmt::format("joinType={} filter={}", joinType, filter));
+    PlanBuilder builder;
+    core::PlanNodeId mergeJoinNodeId;
+    const auto plan = builder.values(generateLazyInput(leftVectors))
+                          .mergeJoin(
+                              {"t0"},
+                              {"u0"},
+                              builder.newPlan()
+                                  .values(generateLazyInput(rightVectors))
+                                  .planNode(),
+                              filter,
+                              outputLayout,
+                              joinType,
+                              /*enableSpill=*/true)
+                          .capturePlanNodeId(mergeJoinNodeId)
+                          .planNode();
+
+    const auto spillDirectory = TempDirectoryPath::create();
+    TestScopedSpillInjection scopedSpillInjection(100, ".*MergeJoin.*");
+    const auto task = queryBuilder(plan, 2)
+                          .spillDirectory(spillDirectory->getPath())
+                          .config(core::QueryConfig::kSpillEnabled, true)
+                          .config(
+                              core::QueryConfig::kMergeJoinStreamLeftSide,
+                              joinType == core::JoinType::kInner)
+                          .assertResults(sql);
+
+    const auto stats = toPlanStats(task->taskStats());
+    const auto& planStats = stats.at(mergeJoinNodeId);
+    ASSERT_GT(planStats.spilledBytes, 0);
+    if (joinType == core::JoinType::kInner) {
+      ASSERT_GT(
+          planStats.customSum(MergeJoinStatNames::kStreamedLeftBatches), 0);
+    }
+  };
+
+  assertSpilled(
+      core::JoinType::kInner,
+      "t1 + u1 > 118",
+      {"t0", "t1", "u0", "u1"},
+      "SELECT t0, t1, u0, u1 FROM t JOIN u ON t0 = u0 AND t1 + u1 > 118");
+  // Filtered and anti joins track matched rows by stable batch ids, which must
+  // survive re-reading a spilled batch into a new vector.
+  assertSpilled(
+      core::JoinType::kLeftSemiFilter,
+      "t1 + u1 > 118",
+      {"t0", "t1"},
+      "SELECT t0, t1 FROM t WHERE t0 IN (SELECT u0 FROM u WHERE t1 + u1 > 118)");
+  assertSpilled(
+      core::JoinType::kRightSemiFilter,
+      "t1 + u1 > 118",
+      {"u0", "u1"},
+      "SELECT u0, u1 FROM u WHERE u0 IN (SELECT t0 FROM t WHERE t1 + u1 > 118)");
+  assertSpilled(
+      core::JoinType::kAnti,
+      "",
+      {"t0", "t1"},
+      "SELECT t0, t1 FROM t WHERE NOT exists (SELECT 1 FROM u WHERE t0 = u0)");
+
+  assertSpilled(
+      core::JoinType::kRight,
+      "t1 + u1 > 118",
+      {"t0", "t1", "u0", "u1"},
+      "SELECT t0, t1, u0, u1 FROM t RIGHT JOIN u ON t0 = u0 AND t1 + u1 > 118");
+  assertSpilled(
+      core::JoinType::kFull,
+      "t1 + u1 > 118",
+      {"t0", "t1", "u0", "u1"},
+      "SELECT t0, t1, u0, u1 FROM t FULL OUTER JOIN u ON t0 = u0 AND t1 + u1 > 118");
+}
+
+TEST_F(MergeJoinTest, spillRestoreSplitBatchOnce) {
+  const auto left = makeRowVector({"t0"}, {makeFlatVector<int64_t>({1, 2})});
+  const std::vector<RowVectorPtr> right{
+      makeRowVector(
+          {"u0", "u1"},
+          {makeFlatVector<int64_t>(32, [](auto) { return 1; }),
+           makeFlatVector<int64_t>(32, [](auto row) { return row + 10; })}),
+      makeRowVector(
+          {"u0", "u1"},
+          {makeFlatVector<int64_t>({1, 2}),
+           makeFlatVector<int64_t>({14, 20})})};
+  createDuckDbTable("t", {left});
+  createDuckDbTable("u", right);
+
+  PlanBuilder builder;
+  core::PlanNodeId mergeJoinNodeId;
+  const auto plan = builder.values({left})
+                        .mergeJoin(
+                            {"t0"},
+                            {"u0"},
+                            builder.newPlan().values(right).planNode(),
+                            "",
+                            {"t0", "u1"},
+                            core::JoinType::kInner,
+                            /*enableSpill=*/true)
+                        .capturePlanNodeId(mergeJoinNodeId)
+                        .planNode();
+
+  const auto spillDirectory = TempDirectoryPath::create();
+  TestScopedSpillInjection scopedSpillInjection(100, ".*MergeJoin.*");
+  const auto task =
+      queryBuilder(plan, 2)
+          .spillDirectory(spillDirectory->getPath())
+          .config(core::QueryConfig::kSpillEnabled, true)
+          .config(core::QueryConfig::kSpillWriteBufferSize, 16)
+          .config(core::QueryConfig::kMaxSpillFileSize, 256)
+          .assertResults("SELECT t0, u1 FROM t JOIN u ON t0 = u0");
+
+  const auto stats = toPlanStats(task->taskStats());
+  const auto& joinStats = stats.at(mergeJoinNodeId);
+  // The first right batch spills into several files and is read back as one
+  // batch.
+  ASSERT_GT(joinStats.spilledFiles, 1);
+  // One left row consumes that batch across many output calls. The cached
+  // batch should be read only once.
+  ASSERT_EQ(
+      joinStats.customSum(Operator::kSpillReadBytes), joinStats.spilledBytes);
+}
+
+TEST_F(MergeJoinTest, spillStringFilterReleasesInputBuffers) {
+  constexpr vector_size_t kNumRows{1'024};
+  const auto left = makeRowVector({"t0"}, {makeFlatVector<int64_t>({1})});
+  std::vector<RowVectorPtr> right;
+  for (int32_t batch = 0; batch < 64; ++batch) {
+    right.push_back(makeRowVector(
+        {"u0", "u1"},
+        {makeFlatVector<int64_t>(kNumRows, [](auto) { return 1; }),
+         makeFlatVector<std::string>(kNumRows, [batch](auto row) {
+           return fmt::format("{:01024}", batch * kNumRows + row);
+         })}));
+  }
+  const auto rightType = right.front()->rowType();
+  const auto files = writeToFiles(right);
+  right.clear();
+
+  PlanBuilder builder;
+  core::PlanNodeId scanId;
+  core::PlanNodeId joinId;
+  const auto rightPlan = builder.newPlan()
+                             .tableScan(rightType)
+                             .capturePlanNodeId(scanId)
+                             .planNode();
+  const auto plan = builder.values({left})
+                        .mergeJoin(
+                            {"t0"},
+                            {"u0"},
+                            rightPlan,
+                            "length(u1) > 512",
+                            {"t0"},
+                            core::JoinType::kLeftSemiFilter,
+                            /*enableSpill=*/true)
+                        .capturePlanNodeId(joinId)
+                        .planNode();
+
+  // Scan 64 MiB of strings under a 32 MiB cap. The filter-only column must
+  // release each batch's string buffers so that spilling can reclaim them.
+  const auto spillDirectory = TempDirectoryPath::create();
+  const auto task = queryBuilder(plan, kNumRows)
+                        .splits(scanId, makeHiveConnectorSplits(files))
+                        .maxQueryCapacity(32LL << 20)
+                        .spillDirectory(spillDirectory->getPath())
+                        .config(core::QueryConfig::kSpillEnabled, true)
+                        .assertResults({left});
+  const auto stats = toPlanStats(task->taskStats());
+  ASSERT_GT(stats.at(joinId).spilledBytes, 0);
 }
 
 TEST_F(MergeJoinTest, someNulls) {
@@ -2599,6 +2807,27 @@ TEST_F(MergeJoinTest, testJoinWithTwoKeysAndSecondColumnHasNulls) {
        makeNullableFlatVector<StringView>({"1", std::nullopt, "2", "3"})});
 
   testJoinTwoKeysWithNulls(left, right);
+}
+
+TEST_F(MergeJoinTest, filterWithLargeInitialBatch) {
+  const auto left =
+      makeNamedRowVector("t0", makeFlatVector<int64_t>({1, 2, 3, 4}));
+  const auto right =
+      makeNamedRowVector("u0", makeFlatVector<int64_t>({1, 2, 3, 4}));
+  PlanBuilder builder;
+  const auto plan = builder.values({left})
+                        .mergeJoin(
+                            {"t0"},
+                            {"u0"},
+                            builder.newPlan().values({right}).planNode(),
+                            "u0 > 0",
+                            {"t0"},
+                            core::JoinType::kLeftSemiFilter)
+                        .planNode();
+
+  queryBuilder(plan, 2)
+      .config(core::QueryConfig::kMergeJoinOutputBatchStartSize, 4)
+      .assertResults({left});
 }
 
 // Test that the dynamic output batch sizing follows the expected growth pattern

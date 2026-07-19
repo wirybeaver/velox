@@ -5,25 +5,17 @@ Spilling
 Background
 ----------
 
-Spilling in Velox allows a query to succeed using a limited amount of memory
-when some operators are accumulating large state. For example, a hash
-aggregation operator stores the intermediate aggregation state in a
-`hash table <hash-table.html>`_,
-and it starts to produce the results after processing all the input.  In high
-cardinality workloads (large number of groups) the size of the hash table
-exceeds the query’s memory limit.
+Some operators need to keep data in memory across input batches. For example,
+hash aggregation keeps one entry per group in a `hash table <hash-table.html>`_.
+With enough groups, the table can exceed the query's memory limit.
 
-To allow such queries to succeed, spilling kicks in and writes part of the
-operator's state to disk. After operator received all input, it reads back the
-spilled state from disk and merges it with un-spilled state in memory to
-produce the result. The spilling process consists of two phases: spilling and
-restoring. The spilling phase is executed while the operator processes input.
-It decides which parts of the operator state to spill and how to store the
-spilled state on disk. The restoring phase is executed after the operator has
-processed all the input. It reads the spilled state from disk and merges it
-with un-spilled state in memory to produce the result. Different operators use
-different spilling algorithms. This document discusses the algorithms used by
-Hash Aggregation, Order By, and Hash Join operators.
+To free memory, the operator *spills* part of its state to disk. It *restores*
+that state when it needs the data again. Hash aggregation restores spilled
+groups after reading all its input. Sort merge join can restore rows for one
+key while it still has more keys to process.
+
+This document describes spilling for Hash Aggregation, Order By, Hash Join,
+and Sort Merge Join.
 
 Spilling Framework
 ------------------
@@ -45,19 +37,13 @@ The spilling framework consists of the following major software objects:
 
 Spiller
 ^^^^^^^
-The Spiller object provides the spilling functions for all the operators
-and helps them manage their spilled state on disk. There is one Spiller object
-created for each operator. The Spiller object takes a row container object on
-construction (except hash probe operator which doesn’t buffer input and
-directly writes spilling rows to disk). The row container is a row-wise
-in-memory data store owned by the operator to store its in-memory state that
-could be spilled to disk when there is no memory available. For example, the
-row container of a hash aggregation operator stores the intermediate
-aggregation state with one row per each group (a unique combination of the
-values of the grouping keys). When the operator needs to spill, the Spiller
-scans all the rows in the row container and calculates each row’s partition
-number, decides which partitions need to spill, and then write them out as a
-list of files. The Spiller can sort the data before writing to disk. If sorting
+The Spiller manages an operator's spilled state on disk. Operators can pass
+row vectors directly to the Spiller or let it collect rows from a row
+container. For example, hash aggregation stores one row of intermediate
+state per group in a row container. To spill, the Spiller scans the container,
+determines each row's partition, and writes selected partitions to files.
+
+The Spiller can sort the data before writing to disk. If sorting
 is enabled, the Spiller creates a separate file for each sorted run. On
 restore, the Spiller reads back the spilled data to restore the in-memory
 state. If sorting is enabled, it creates a merge sort reader to read the sorted
@@ -134,21 +120,17 @@ and then selects a number of partitions to spill.
 
     void Spiller::fillSpillRuns(std::vector<SpillableStats>& statsList);
 
-**spill vector**: the operator spills a row vector to a specified partition. The
-Spiller directly appends the row vector to the currently open spill file from
-that partition. The spilling process is also controlled by the operator. It is
-used for spilling by the hash join. Both hash build and hash probe operators
-spill input rows to disk if the corresponding partition has been spilled. For
-the hash build operator, if a partition has been spilled, then all the input
-rows from that partition have to spill as we can’t build a hash table with a
-subset of rows from that partition to join. For the hash probe operator, it
-itself is not spillable but it needs to spill the input rows if the associated
-partition has been spilled by the hash build. We discuss this further in the
-hash join spilling section.
+**spill vector**: the operator chooses a row vector and a partition. The
+Spiller appends the vector to the partition's spill file. Hash join uses
+this API to spill incoming build and probe rows that belong to a spilled
+partition. Sort merge join uses it to spill a buffered input batch for the
+current join key.
 
 .. code-block:: c++
 
-    void Spiller::spill(uint32_t partition, const RowVectorPtr& spillVector);
+    void NoRowContainerSpiller::spill(
+        const SpillPartitionId& partitionId,
+        const RowVectorPtr& spillVector);
 
 Restore APIs
 """"""""""""
@@ -202,14 +184,10 @@ vectors.
 Spill Triggers
 --------------
 
-Spilling will be integrated with the Velox memory management system as a way to
-reclaim memory when the system lacks memory. Whenever an operator can’t
-allocate or reserve new memory, the memory arbitrator will select a number of
-Velox tasks to shrink their memory usage to satisfy the new memory allocation
-or reservation request. Each selected task will try to reclaim memory from its
-spillable operators. The latter in turn frees up memory by spilling out (part)
-of its memory state to disk. The integration of spilling with the memory
-management system is under development.
+When an operator needs more memory than its query can reserve, the
+`memory arbitrator <memory.html#memory-arbitrator>`_ can ask tasks to
+reclaim memory. Each selected task asks its spillable operators to free
+memory by writing part of their state to disk.
 
 Spill Parameters
 ----------------
@@ -467,12 +445,6 @@ HashBuild
    input.
 9. Go back to step 1 to repeat the next hash table build process.
 
-Note that once we have memory arbitration support later, the spilling can also
-be triggered by the memory arbitrator on behalf of any failed memory allocation
-or reservation request from any operators. The memory arbitrator will stop the
-evicted tasks first before spilling so we might not need the coordinator support
-if the spilling is triggered in that case.
-
 HashProbe
 """""""""
 
@@ -529,6 +501,36 @@ spilling:
 * To parallelize the hash table build from the spilled partition, the hash join
   bridge will split the spill partition files among the hash build operators
   with each one having an equally-sized shard to restore.
+
+Sort Merge Join
+^^^^^^^^^^^^^^^
+
+Sort merge join reads both inputs in key order. Once it finishes a key, it
+can release the rows for that key. But what if the rows for a single key
+exceed the query's memory limit?
+
+Consider an inner join where two rows in one left batch have key 7. On
+the right, rows with key 7 fill eight batches. Each left row matches every
+right row with that key, so the join needs all eight batches for both rows.
+
+The rows buffered for the current key form the *match window*. To free
+memory, the join can spill whole batches from either side of the window.
+It writes each batch as is and keeps track of its spill files. The inputs
+are already sorted, so there is no need to sort or repartition the rows.
+
+Upstream operators allocate the batches, so the join adds their size to
+the reclaimable memory it reports to the memory arbitrator. During reclaim,
+the join keeps batches used by the current input or output in memory. If
+the key may continue on either side, the join also keeps the last batch on
+that side to compare keys with the next batch.
+
+The join restores batches on demand in their original row order. It caches
+only the most recently restored batch on each side. Suppose three of the
+eight right batches spill. The join produces all matches for the first
+left row before moving to the second, so it reads the three spilled
+batches twice, for a total of six batch reads.
+
+Sort merge join spilling is currently enabled only in tests.
 
 Reclaim Across Memory Resources
 -------------------------------
@@ -611,6 +613,7 @@ the caller uses to materialize per-query reclaimers for pools tagged
 ``"cxl"``:
 
 .. code-block:: c++
+
   auto cxlResource = std::make_shared<memory::CustomMemoryResource>(
       "cxl",
       std::make_shared<CxlAllocator>(...),
@@ -655,16 +658,8 @@ Future Work
 
 Memory Arbitration
 ^^^^^^^^^^^^^^^^^^
-Introduce memory arbitration logic to choose operators to reclaim memory from
-running queries when any operator fails to allocate or reserve memory. The
-memory arbitrator can reclaim memory from both spillable and some non-spillbale
-operators which store data in the RowContainer. For spillable operator, we need
-to add arena compaction to free up unused memory chunks. For non-spillable
-operator such as partial aggregation, the memory arbitrator can reclaim memory
-by requesting partial aggregation operator to flush its state to the downstream
-query stage. The memory arbitration logic will allow queries to complete
-successfully using limited amounts of memory and enable dynamic memory sharing
-between concurrent queries to improve overall memory efficiency.
+Operators that store rows in a RowContainer could reclaim more memory
+after spilling by compacting the arena to free unused memory chunks.
 
 Runtime Statistics Collection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

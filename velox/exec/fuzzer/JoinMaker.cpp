@@ -353,7 +353,8 @@ core::PlanNodePtr JoinMaker::makeMergeJoinPlan(
           buildPlan.orderBy(buildSource->keys(), false).planNode(),
           filter_,
           outputColumns_,
-          joinType)
+          joinType,
+          /*enableSpill=*/true)
       .planNode();
 }
 

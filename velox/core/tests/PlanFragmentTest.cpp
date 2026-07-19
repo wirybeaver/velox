@@ -326,6 +326,29 @@ TEST_F(PlanFragmentTest, hashJoin) {
   }
 }
 
+TEST_F(PlanFragmentTest, mergeJoinCanSpill) {
+  const auto join = std::make_shared<MergeJoinNode>(
+      "mergeJoin",
+      JoinType::kInner,
+      std::vector<FieldAccessTypedExprPtr>{
+          std::make_shared<FieldAccessTypedExpr>(BIGINT(), "c0")},
+      std::vector<FieldAccessTypedExprPtr>{
+          std::make_shared<FieldAccessTypedExpr>(BIGINT(), "u0")},
+      nullptr,
+      valueNode_,
+      probeValueNode_,
+      rowType_);
+  const PlanFragment planFragment{join};
+
+  std::unordered_map<std::string, std::string> config{
+      {QueryConfig::kSpillEnabled, "true"}};
+  ASSERT_FALSE(planFragment.canSpill(QueryConfig(config)));
+  join->testingEnableSpill();
+  ASSERT_TRUE(planFragment.canSpill(QueryConfig(config)));
+  config[QueryConfig::kJoinSpillEnabled] = "false";
+  ASSERT_FALSE(planFragment.canSpill(QueryConfig(config)));
+}
+
 TEST_F(PlanFragmentTest, executionStrategyToString) {
   ASSERT_EQ(
       executionStrategyToString(core::ExecutionStrategy::kUngrouped),

@@ -526,9 +526,19 @@ that side to compare keys with the next batch.
 
 The join restores batches on demand in their original row order. It caches
 only the most recently restored batch on each side. Suppose three of the
-eight right batches spill. The join produces all matches for the first
-left row before moving to the second, so it reads the three spilled
-batches twice, for a total of six batch reads.
+eight right batches spill. Processing one left row at a time would take
+six batch reads. Instead, the join matches both left rows against each
+right batch while it is in memory. This takes just three batch reads.
+
+The join normally processes one outer row at a time. If the inner side
+has spilled when output starts, inner joins and unfiltered joins can
+process one pair of batches at a time. Each outer batch (the left batch
+in the example) then needs just one read of each spilled inner batch.
+A semi join without a filter needs only one matching inner row.
+
+Outer, semi and anti joins with a filter still process one outer row at a
+time. They rely on the matches for each row being consecutive to determine
+whether any match passed the filter.
 
 Sort merge join spilling is currently enabled only in tests.
 

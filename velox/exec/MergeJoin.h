@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
@@ -209,6 +210,8 @@ class MergeJoin : public Operator {
     // Retained bytes of buffered batches that have not been spilled.
     uint64_t bufferedBytes{0};
 
+    bool hasSpilled{false};
+
     // Keeps the last spill read across output calls. At most one batch per
     // side is cached, independent of the match window size.
     RowVectorPtr restoredInput;
@@ -249,6 +252,14 @@ class MergeJoin : public Operator {
     // A convenience method to set or update 'cursor'.
     void setCursor(size_t batchIndex, vector_size_t rowIndex) {
       cursor = Cursor{batchIndex, rowIndex};
+    }
+
+    // Returns the [begin, end) rows of batch 'batchIndex' in this match.
+    std::pair<vector_size_t, vector_size_t> rowRange(size_t batchIndex) const {
+      return {
+          batchIndex == 0 ? startRowIndex : 0,
+          batchIndex == inputs.size() - 1 ? endRowIndex
+                                          : inputs[batchIndex].numRows};
     }
   };
 
@@ -308,6 +319,17 @@ class MergeJoin : public Operator {
   // addToOutputForRightJoin
   template <bool IsLeftJoin>
   bool addToOutputImpl();
+
+  // Adds the cross product of the current matches one outer row at a time.
+  // Returns true if the current output must be returned first.
+  template <bool IsLeftJoin>
+  bool addRowsToOutput();
+
+  // Adds the cross product one pair of outer and inner batches at a time, so
+  // each spilled inner batch is read once per outer batch instead of once per
+  // outer row. Returns true if the current output must be returned first.
+  template <bool IsLeftJoin>
+  bool addBlocksToOutput();
 
   // Tries to add one row of output by writing to the indices of the output
   // dictionaries. By default, this operator returns dictionaries wrapped around
@@ -786,6 +808,9 @@ class MergeJoin : public Operator {
   // Bytes of in-memory match batches, published by updateBufferedBytes() for
   // the arbitrator, which may read it while the driver is running.
   std::atomic<uint64_t> bufferedBytes_{0};
+
+  // Output order chosen when starting a match.
+  bool useBatchOrder_{false};
 
   // Row number on the left side (input_) to process next.
   vector_size_t leftRowIndex_{0};

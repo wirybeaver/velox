@@ -627,6 +627,48 @@ TEST_F(MergeJoinTest, spillRestoreSplitBatchOnce) {
       joinStats.customSum(Operator::kSpillReadBytes), joinStats.spilledBytes);
 }
 
+TEST_F(MergeJoinTest, spillReadsInnerBatchOncePerOuterBatch) {
+  const auto left =
+      makeRowVector({"t0"}, {makeFlatVector<int64_t>({1, 1, 1, 2})});
+  std::vector<RowVectorPtr> right;
+  for (auto i = 0; i < 3; ++i) {
+    right.push_back(makeRowVector({"u0"}, {makeFlatVector<int64_t>({1, 1})}));
+  }
+  right.push_back(makeRowVector({"u0"}, {makeFlatVector<int64_t>({1, 2})}));
+  createDuckDbTable("t", {left});
+  createDuckDbTable("u", right);
+
+  PlanBuilder builder;
+  core::PlanNodeId mergeJoinNodeId;
+  const auto plan = builder.values({left})
+                        .mergeJoin(
+                            {"t0"},
+                            {"u0"},
+                            builder.newPlan().values(right).planNode(),
+                            "",
+                            {"t0", "u0"},
+                            core::JoinType::kInner,
+                            /*enableSpill=*/true)
+                        .capturePlanNodeId(mergeJoinNodeId)
+                        .planNode();
+
+  const auto spillDirectory = TempDirectoryPath::create();
+  TestScopedSpillInjection scopedSpillInjection(100, ".*MergeJoin.*");
+  const auto task =
+      queryBuilder(plan, 2)
+          .spillDirectory(spillDirectory->getPath())
+          .config(core::QueryConfig::kSpillEnabled, true)
+          .assertResults("SELECT t0, u0 FROM t JOIN u ON t0 = u0");
+
+  const auto stats = toPlanStats(task->taskStats());
+  const auto& joinStats = stats.at(mergeJoinNodeId);
+  // The first three right batches spill. All three left rows with key 1 come
+  // from one batch, so each spilled batch is read back once.
+  ASSERT_GT(joinStats.spilledBytes, 0);
+  ASSERT_EQ(
+      joinStats.customSum(Operator::kSpillReadBytes), joinStats.spilledBytes);
+}
+
 TEST_F(MergeJoinTest, spillStringFilterReleasesInputBuffers) {
   constexpr vector_size_t kNumRows{1'024};
   const auto left = makeRowVector({"t0"}, {makeFlatVector<int64_t>({1})});
@@ -1280,6 +1322,11 @@ TEST_F(MergeJoinTest, semiJoin) {
     AssertQueryBuilder(plan, duckDbQueryRunner_).assertResults(sql);
   };
 
+  testSemiJoin(
+      "",
+      "SELECT t0 FROM t WHERE t0 IN (SELECT u0 FROM u)",
+      {"t0"},
+      core::JoinType::kLeftSemiFilter);
   testSemiJoin(
       "t0 >1",
       "SELECT t0 FROM t where t0 IN (SELECT u0 from u) and t0 > 1",

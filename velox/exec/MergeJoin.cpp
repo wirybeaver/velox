@@ -520,6 +520,7 @@ void MergeJoin::reclaim(
       auto& batch = inputs[i];
       if (isInputReclaimable(batch.input)) {
         spillMatchBatch(batch);
+        (*match)->hasSpilled = true;
         (*match)->bufferedBytes -= batch.bytes;
         batch.input.reset();
       }
@@ -904,20 +905,7 @@ bool MergeJoin::addToOutput() {
 }
 
 template <bool IsLeftJoin>
-bool MergeJoin::addToOutputImpl() {
-  if constexpr (IsLeftJoin) {
-    if (isFullJoin(joinType_) && filter_ &&
-        provisionalRightOutputCursor_.has_value()) {
-      if (appendProvisionalRightRows()) {
-        return true;
-      }
-      matchedRightRowIds_.clear();
-      leftMatch_.reset();
-      resetRightMatch();
-      return outputSize_ == outputBatchSize_;
-    }
-  }
-
+bool MergeJoin::addRowsToOutput() {
   // For left join: outerMatch=left, innerMatch=right
   // For right join: outerMatch=right, innerMatch=left
   auto& outerMatch = IsLeftJoin ? leftMatch_ : rightMatch_;
@@ -958,14 +946,7 @@ bool MergeJoin::addToOutputImpl() {
           : innerMatch->startRowIndex;
 
       const auto numInnerBatches = innerMatch->inputs.size();
-      // TODO: Since semi joins only require determining if there is at least
-      // one match on the other side, we could explore specialized algorithms
-      // or data structures that short-circuit the join process once a match
-      // is found.
-      // Handle semi-filter join optimization
-      const bool isSemiFilter = IsLeftJoin
-          ? (isLeftSemiFilterJoin(joinType_) && !filter_)
-          : (isRightSemiFilterJoin(joinType_) && !filter_);
+      const bool isSemiFilter = isSemiFilterJoin(joinType_) && !filter_;
 
       for (size_t innerBatchIndex = isSemiFilter ? numInnerBatches - 1
                                                  : innerFirstBatch;
@@ -1027,6 +1008,95 @@ bool MergeJoin::addToOutputImpl() {
         }
       }
     }
+  }
+  return false;
+}
+
+template <bool IsLeftJoin>
+bool MergeJoin::addBlocksToOutput() {
+  auto& outer = IsLeftJoin ? *leftMatch_ : *rightMatch_;
+  auto& inner = IsLeftJoin ? *rightMatch_ : *leftMatch_;
+  // Cursors are set together and point at the next pair to add.
+  const auto firstOuterIndex = outer.cursor ? outer.cursor->batchIndex : 0;
+  for (auto outerIndex = firstOuterIndex; outerIndex < outer.inputs.size();
+       ++outerIndex) {
+    const auto [outerBegin, outerEnd] = outer.rowRange(outerIndex);
+    if (outerBegin >= outerEnd) {
+      continue;
+    }
+    // Copy: restoring an inner batch below may reclaim this one.
+    const auto outerBatch = matchInput(outer, outerIndex);
+    const auto outerId = outer.inputs[outerIndex].id;
+    const bool resumeOuter = outer.cursor && outerIndex == firstOuterIndex;
+    const auto firstInnerIndex = resumeOuter ? inner.cursor->batchIndex : 0;
+
+    for (auto innerIndex = firstInnerIndex; innerIndex < inner.inputs.size();
+         ++innerIndex) {
+      const auto [innerBegin, innerEnd] = inner.rowRange(innerIndex);
+      if (innerBegin >= innerEnd) {
+        continue;
+      }
+      const auto& innerBatch = matchInput(inner, innerIndex);
+      const auto innerId = inner.inputs[innerIndex].id;
+      const bool resume = resumeOuter && innerIndex == firstInnerIndex;
+      auto outerRow = resume ? outer.cursor->rowIndex : outerBegin;
+      auto innerRow = resume ? inner.cursor->rowIndex : innerBegin;
+
+      const auto& leftBatch = IsLeftJoin ? outerBatch : innerBatch;
+      const auto& rightBatch = IsLeftJoin ? innerBatch : outerBatch;
+      const auto leftId = IsLeftJoin ? outerId : innerId;
+      const auto rightId = IsLeftJoin ? innerId : outerId;
+      if (prepareOutput(leftBatch, rightBatch)) {
+        output_->resize(outputSize_);
+        outer.setCursor(outerIndex, outerRow);
+        inner.setCursor(innerIndex, innerRow);
+        return true;
+      }
+
+      for (; outerRow < outerEnd; ++outerRow, innerRow = innerBegin) {
+        for (; innerRow < innerEnd; ++innerRow) {
+          const auto leftRow = IsLeftJoin ? outerRow : innerRow;
+          const auto rightRow = IsLeftJoin ? innerRow : outerRow;
+          if (!tryAddOutputRow(
+                  leftBatch, leftRow, leftId, rightBatch, rightRow, rightId)) {
+            outer.setCursor(outerIndex, outerRow);
+            inner.setCursor(innerIndex, innerRow);
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+template <bool IsLeftJoin>
+bool MergeJoin::addToOutputImpl() {
+  if constexpr (IsLeftJoin) {
+    if (isFullJoin(joinType_) && filter_ &&
+        provisionalRightOutputCursor_.has_value()) {
+      if (appendProvisionalRightRows()) {
+        return true;
+      }
+      matchedRightRowIds_.clear();
+      leftMatch_.reset();
+      resetRightMatch();
+      return outputSize_ == outputBatchSize_;
+    }
+  }
+
+  // A reclaim can spill more batches between output calls. Resume in the
+  // same order so the cursors still identify the next pair of rows.
+  const auto& inner = IsLeftJoin ? *rightMatch_ : *leftMatch_;
+  if (!inner.cursor) {
+    // Filtered outer, semi and anti joins need consecutive matches. A semi
+    // join without a filter needs only the last inner row.
+    useBatchOrder_ = inner.hasSpilled && !(filter_ && joinTracker_) &&
+        !isSemiFilterJoin(joinType_);
+  }
+  if (useBatchOrder_ ? addBlocksToOutput<IsLeftJoin>()
+                     : addRowsToOutput<IsLeftJoin>()) {
+    return true;
   }
 
   if constexpr (IsLeftJoin) {
@@ -1115,11 +1185,8 @@ bool MergeJoin::appendProvisionalRightRows() {
 
   for (; rightBatchIndex < numRightBatches; ++rightBatchIndex) {
     const auto rightBatch = matchInput(*rightMatch_, rightBatchIndex);
-    const auto batchStartRow =
-        (rightBatchIndex == 0) ? rightMatch_->startRowIndex : 0;
-    const auto batchEndRow = (rightBatchIndex == numRightBatches - 1)
-        ? rightMatch_->endRowIndex
-        : rightBatch->size();
+    const auto [batchStartRow, batchEndRow] =
+        rightMatch_->rowRange(rightBatchIndex);
 
     for (auto row = std::max(batchStartRow, rightRowIndex); row < batchEndRow;
          ++row) {

@@ -554,9 +554,11 @@ keys.
 While producing output, the operator re-reads spilled match batches from their
 spill files as needed. Each side caches its last re-read batch across output
 calls. The cache is replaced when the join reads another spilled batch and can
-be reclaimed when it is no longer backing the current output. Since the join
-emits all matches of one row before moving to the next, a window with several
-spilled batches on the inner side is re-read once per outer row.
+be reclaimed when it is no longer backing the current output. Inner joins and
+outer joins without a filter produce the window one pair of outer and inner
+batches at a time, so each spilled inner batch is read once per outer batch.
+Filtered outer, semi and anti joins emit all matches of one outer row before
+moving to the next, so they read each spilled inner batch once per outer row.
 
 Sort merge join spilling is enabled by the global spill configuration and the
 join spill configuration, the same settings used by hash join spilling.

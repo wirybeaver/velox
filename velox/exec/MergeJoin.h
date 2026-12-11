@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
@@ -247,6 +248,14 @@ class MergeJoin : public Operator {
     void setCursor(size_t batchIndex, vector_size_t rowIndex) {
       cursor = Cursor{batchIndex, rowIndex};
     }
+
+    // Returns the [begin, end) rows of batch 'batchIndex' in this match.
+    std::pair<vector_size_t, vector_size_t> rowRange(size_t batchIndex) const {
+      return {
+          batchIndex == 0 ? startRowIndex : 0,
+          batchIndex == inputs.size() - 1 ? endRowIndex
+                                          : inputs[batchIndex].numRows};
+    }
   };
 
   // Given a partial set of rows with matching keys (match) finds all rows from
@@ -305,6 +314,21 @@ class MergeJoin : public Operator {
   // addToOutputForRightJoin
   template <bool IsLeftJoin>
   bool addToOutputImpl();
+
+  // Adds the cross product of the current matches one outer row at a time.
+  // Returns true if the current output must be returned first.
+  template <bool IsLeftJoin>
+  bool addRowsToOutput();
+
+  // Adds the cross product one pair of outer and inner batches at a time, so
+  // each spilled inner batch is read once per outer batch instead of once per
+  // outer row. Returns true if the current output must be returned first.
+  template <bool IsLeftJoin>
+  bool addBlocksToOutput();
+
+  // True if the output rows of one outer row may be interleaved with those of
+  // other outer rows, which addBlocksToOutput() does.
+  bool canAddBlocksToOutput() const;
 
   // Tries to add one row of output by writing to the indices of the output
   // dictionaries. By default, this operator returns dictionaries wrapped around

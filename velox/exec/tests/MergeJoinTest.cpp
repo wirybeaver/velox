@@ -636,6 +636,49 @@ TEST_F(MergeJoinTest, spillRestoreSplitBatchOnce) {
       joinStats.customStats.at("spillReadBytes").sum, joinStats.spilledBytes);
 }
 
+TEST_F(MergeJoinTest, spillReadsInnerBatchOncePerOuterBatch) {
+  const auto left =
+      makeRowVector({"t0"}, {makeFlatVector<int64_t>({1, 1, 1, 2})});
+  std::vector<RowVectorPtr> right;
+  for (auto i = 0; i < 3; ++i) {
+    right.push_back(makeRowVector({"u0"}, {makeFlatVector<int64_t>({1, 1})}));
+  }
+  right.push_back(makeRowVector({"u0"}, {makeFlatVector<int64_t>({1, 2})}));
+  createDuckDbTable("t", {left});
+  createDuckDbTable("u", right);
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId mergeJoinNodeId;
+  const auto plan =
+      PlanBuilder(planNodeIdGenerator)
+          .values({left})
+          .mergeJoin(
+              {"t0"},
+              {"u0"},
+              PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+              "",
+              {"t0", "u0"})
+          .capturePlanNodeId(mergeJoinNodeId)
+          .planNode();
+
+  const auto spillDirectory = TempDirectoryPath::create();
+  TestScopedSpillInjection scopedSpillInjection(100, ".*MergeJoin.*");
+  const auto task =
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .spillDirectory(spillDirectory->getPath())
+          .config(core::QueryConfig::kSpillEnabled, true)
+          .config(core::QueryConfig::kJoinSpillEnabled, true)
+          .assertResults("SELECT t0, u0 FROM t JOIN u ON t0 = u0");
+
+  const auto stats = toPlanStats(task->taskStats());
+  const auto& joinStats = stats.at(mergeJoinNodeId);
+  // The first three right batches spill. All three left rows with key 1 come
+  // from one batch, so each spilled batch is read back once.
+  ASSERT_GT(joinStats.spilledBytes, 0);
+  ASSERT_EQ(
+      joinStats.customStats.at("spillReadBytes").sum, joinStats.spilledBytes);
+}
+
 TEST_F(MergeJoinTest, reclaimableBytesIncludeMatchBatches) {
   const auto left = makeRowVector({"t0"}, {makeFlatVector<int64_t>({1, 2})});
   const std::vector<RowVectorPtr> right{
@@ -3642,14 +3685,15 @@ TEST_F(MergeJoinTest, flatMapVectorCopiedKeysAbsentFromCopiedRows) {
                       {"t0", "u1"},
                       core::JoinType::kInner)
                   .planNode();
+  // Both left rows join the first right batch before the second one.
   auto expected = makeRowVector({
       makeFlatVector<int64_t>({1, 1, 1, 1, 1, 1}),
       makeFlatMapVector<int32_t, int64_t>({
           {{1, 10}},
           {{2, 20}},
-          {{3, 30}},
           {{1, 10}},
           {{2, 20}},
+          {{3, 30}},
           {{3, 30}},
       }),
   });

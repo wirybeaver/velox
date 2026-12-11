@@ -315,20 +315,21 @@ class MergeJoin : public Operator {
   template <bool IsLeftJoin>
   bool addToOutputImpl();
 
-  // Adds the cross product of the current matches one outer row at a time.
-  // Returns true if the current output must be returned first.
-  template <bool IsLeftJoin>
-  bool addRowsToOutput();
-
   // Adds the cross product one pair of outer and inner batches at a time, so
   // each spilled inner batch is read once per outer batch instead of once per
-  // outer row. Returns true if the current output must be returned first.
+  // outer row. For filtered outer and anti joins, follows the pairs of each
+  // outer batch with its provisional misses. Returns true if the current
+  // output must be returned first.
   template <bool IsLeftJoin>
   bool addBlocksToOutput();
 
-  // True if the output rows of one outer row may be interleaved with those of
-  // other outer rows, which addBlocksToOutput() does.
-  bool canAddBlocksToOutput() const;
+  // Adds 'outerRow' with nulls for the inner side as a provisional miss. See
+  // JoinTracker. Returns false if the current output must be returned first.
+  template <bool IsLeftJoin>
+  bool tryAddProvisionalOuterRow(
+      const RowVectorPtr& outerBatch,
+      vector_size_t outerRow,
+      uint64_t outerRowId);
 
   // Tries to add one row of output by writing to the indices of the output
   // dictionaries. By default, this operator returns dictionaries wrapped around
@@ -345,11 +346,10 @@ class MergeJoin : public Operator {
       vector_size_t rightRow,
       uint64_t rightBatchId);
 
-  // Encodes a stable identity for a physical right-side row using the
-  // right-side batch id and the row index within that batch. This id is used
-  // to recognize when a provisional right-only row corresponds to a right row
-  // that already has a passing match.
-  uint64_t rightRowId(uint64_t rightBatchId, vector_size_t rightRowIndex) const;
+  // Encodes a stable identity for a row of a match batch using the batch id
+  // and the row index within that batch. Used to recognize rows that already
+  // have a passing match.
+  static uint64_t rowId(uint64_t batchId, vector_size_t rowIndex);
 
   struct ProvisionalRightOutputCursor {
     // Position to resume appending provisional right-only rows from when the
@@ -382,6 +382,16 @@ class MergeJoin : public Operator {
   // a restart position in provisionalRightOutputCursor_ and can be resumed on
   // the next getOutput() call.
   bool appendProvisionalRightRows();
+
+  // Writes left row 'leftRow' of the current output dictionaries and nulls for
+  // the right side at 'outputSize_'.
+  void addLeftRowWithNullRight(vector_size_t leftRow);
+
+  // Writes 'rightRow' of 'rightBatch' and nulls for the left side at
+  // 'outputSize_'.
+  void addRightRowWithNullLeft(
+      const RowVectorPtr& rightBatch,
+      vector_size_t rightRow);
 
   // If the right side projected columns in the current output vector happen to
   // span more than one vector from the right side, they cannot be simply
@@ -537,55 +547,43 @@ class MergeJoin : public Operator {
       const RowVectorPtr& output,
       vector_size_t numRows);
 
-  // As we populate the results of the join, we track whether a given
-  // output row is a result of a match between left and right sides or a miss.
-  // We use JoinTracker::addMatch and addMiss methods for that.
+  // Tracks which output rows are matches of the join keys and which outer row
+  // each of them came from. The outer side is the right side for right and
+  // right semi joins, and the left side otherwise.
   //
-  // The semantic of the filter is to include at least one left side row in the
-  // output after filters are applied. Therefore:
-  //
-  // 1. if left was a miss on the right side: just leave the current row as-is
-  // without even evaluating the filter (it would have to be added even if
-  // filters failed).
-  //
-  // 2. if left was a hit on the side: if at least one row from the key match
-  // passes the filter, leave them as-is. If none passed, add a new row with
-  // the right projections null (see `noMoreFilterResults()`).
-  //
-  // Specifically, once we have a batch of output, we evaluate the filter on a
-  // subset of rows which correspond to matches between left and right sides.
-  // There is no point evaluating filters on misses as these need to be
-  // included in the output regardless of whether filter passes or fails.
-  //
-  // We also track blocks of consecutive output rows that correspond to the
-  // same left-side row. If the filter passes on at least one row in such a
-  // block, we keep the subset of passing rows. However, if the filter failed
-  // on all rows in such a block, we add one of these rows back and update
-  // build-side columns to null.
+  // A filtered join keeps the passing matches, subject to the join type. An
+  // outer row with no passing match is emitted on its own for outer and anti
+  // joins. Such a row is added as a provisional miss once all its matches have
+  // been added. applyFilter() keeps it only if none of those matches passed.
+  // Matches of one outer row may span several output batches and interleave
+  // with other outer rows, so passing outer rows are remembered by id while a
+  // match window continues into the next output batch.
   struct JoinTracker {
     JoinTracker(vector_size_t numRows, memory::MemoryPool* pool)
         : matchingRows_{numRows, false} {
-      leftRowNumbers_ = AlignedBuffer::allocate<vector_size_t>(numRows, pool);
-      rawLeftRowNumbers_ = leftRowNumbers_->asMutable<vector_size_t>();
+      outerRowIds_ = AlignedBuffer::allocate<uint64_t>(numRows, pool);
+      rawOuterRowIds_ = outerRowIds_->asMutable<uint64_t>();
     }
 
-    // Records a row of output that corresponds to a match between a left-side
-    // row and a right-side row. Assigns synthetic number to uniquely identify
-    // the corresponding left-side row. The caller must call addMatch or
-    // addMiss method for each row of output in order, starting with the first
-    // row.
-    void
-    addMatch(uint64_t batchId, vector_size_t row, vector_size_t outputIndex) {
+    // Records an output row that matches outer row 'outerRowId'. The caller
+    // must record every output row with addMatch, addMiss or
+    // addProvisionalMiss.
+    void addMatch(uint64_t outerRowId, vector_size_t outputIndex) {
       matchingRows_.setValid(outputIndex, true);
+      rawOuterRowIds_[outputIndex] = outerRowId;
+    }
 
-      if (lastBatchId_ != batchId || lastIndex_ != row) {
-        // New left-side row.
-        ++lastLeftRowNumber_;
-        lastBatchId_ = batchId;
-        lastIndex_ = row;
-      }
+    // Records an output row that is kept as is.
+    void addMiss(vector_size_t outputIndex) {
+      matchingRows_.setValid(outputIndex, false);
+      rawOuterRowIds_[outputIndex] = kNoOuterRow;
+    }
 
-      rawLeftRowNumbers_[outputIndex] = lastLeftRowNumber_;
+    // Records an output row for outer row 'outerRowId' that is kept only if
+    // none of its matches pass the filter.
+    void addProvisionalMiss(uint64_t outerRowId, vector_size_t outputIndex) {
+      matchingRows_.setValid(outputIndex, false);
+      rawOuterRowIds_[outputIndex] = outerRowId;
     }
 
     // Returns a subset of "match" rows in [0, numRows) range that were
@@ -596,102 +594,55 @@ class MergeJoin : public Operator {
       return matchingRows_;
     }
 
-    // Records a row of output that corresponds to a left-side
-    // row that has no match on the right-side. The caller must call addMatch
-    // or addMiss method for each row of output in order, starting with the
-    // first row.
-    void addMiss(vector_size_t outputIndex) {
-      matchingRows_.setValid(outputIndex, false);
-      resetLastRow();
-    }
-
-    // Starts a new block of tracked rows after a miss or a new input batch.
-    void resetLastRow() {
-      lastBatchId_ = 0;
-      lastIndex_ = -1;
-    }
-
-    // Called for each row that the filter was evaluated on, in order, starting
-    // with the first row. Calls 'onMiss' if the filter failed on all output
-    // rows that correspond to a single left-side row. Use
-    // 'noMoreFilterResults' to make sure 'onMiss' is called for the last
-    // left-side row.
-    template <typename TOnMiss, typename TOnMatch>
-    void processFilterResult(
-        vector_size_t outputIndex,
-        bool passed,
-        const TOnMiss& onMiss,
-        const TOnMatch& onMatch) {
-      const auto rowNumber = rawLeftRowNumbers_[outputIndex];
-      if (currentLeftRowNumber_ != rowNumber) {
-        if (currentRow_ != -1 && !currentRowPassed_) {
-          onMiss(currentRow_);
-        }
-        currentRow_ = outputIndex;
-        currentLeftRowNumber_ = rowNumber;
-        currentRowPassed_ = false;
-      } else {
-        currentRow_ = outputIndex;
+    // Records that the match in 'outputIndex' passed the filter. Returns true
+    // if it is the first passing match of its outer row.
+    bool addPassed(vector_size_t outputIndex) {
+      const auto outerRowId = rawOuterRowIds_[outputIndex];
+      // Matches of one outer row are mostly consecutive.
+      if (outerRowId == lastPassedOuterRow_) {
+        return false;
       }
-
-      if (passed) {
-        onMatch(outputIndex, /*firstMatch=*/!currentRowPassed_);
-        currentRowPassed_ = true;
-      }
+      lastPassedOuterRow_ = outerRowId;
+      return passedOuterRows_.insert(outerRowId).second;
     }
 
-    // Tests whether the resume cursor continues the last tracked outer row.
-    bool isLastMatch(uint64_t batchId, vector_size_t row) const {
-      return lastBatchId_ == batchId && lastIndex_ == row;
+    // True if outer row 'outerRowId' has a passing match.
+    bool hasPassed(uint64_t outerRowId) const {
+      return passedOuterRows_.contains(outerRowId);
     }
 
-    // Called when all rows from the current output batch are processed and the
-    // next batch of output will start with a new left-side row or there will
-    // be no more batches. Calls 'onMiss' for the last left-side row if the
-    // filter failed for all matches of that row.
-    template <typename TOnMiss>
-    void noMoreFilterResults(TOnMiss onMiss) {
-      if (!currentRowPassed_) {
-        onMiss(currentRow_);
-      }
-
-      currentRow_ = -1;
-      currentRowPassed_ = false;
+    // True if 'outputIndex' is a provisional miss whose outer row has a
+    // passing match.
+    bool isSupersededMiss(vector_size_t outputIndex) const {
+      const auto outerRowId = rawOuterRowIds_[outputIndex];
+      return !matchingRows_.isValid(outputIndex) &&
+          outerRowId != kNoOuterRow && hasPassed(outerRowId);
     }
 
-    void reset();
+    // Forgets passing outer rows.
+    void reset() {
+      passedOuterRows_.clear();
+      lastPassedOuterRow_ = kNoOuterRow;
+    }
 
    private:
     // A subset of output rows where left side matched right side on the join
     // keys. Used in filter evaluation.
     SelectivityVector matchingRows_;
 
-    // Stable batch identity and index of the last added row. Re-reading a
-    // spilled batch must not start a new block of matches for the same row.
-    uint64_t lastBatchId_{0};
-    vector_size_t lastIndex_{-1};
+    // Batch ids start at 1, so no row id is zero.
+    static constexpr uint64_t kNoOuterRow{0};
 
-    // Synthetic numbers used to uniquely identify a left-side row. We cannot
-    // use row number from the left-side vector because a given batch of output
-    // may contains rows from multiple left-side batches. Only "match" rows
-    // added via addMatch are being tracked. The values for "miss" rows are
-    // not defined.
-    BufferPtr leftRowNumbers_;
-    vector_size_t* rawLeftRowNumbers_;
+    // Outer row id of each match and provisional miss. kNoOuterRow for other
+    // misses.
+    BufferPtr outerRowIds_;
+    uint64_t* rawOuterRowIds_;
 
-    // Synthetic number assigned to the last added "match" row or zero if no row
-    // has been added yet.
-    vector_size_t lastLeftRowNumber_{0};
+    // Outer rows with a passing match.
+    folly::F14FastSet<uint64_t> passedOuterRows_;
 
-    // Output index of the last output row for which filter result was recorded.
-    vector_size_t currentRow_{-1};
-
-    // Synthetic number for the 'currentRow'.
-    vector_size_t currentLeftRowNumber_{-1};
-
-    // True if at least one row in a block of output rows corresponding a single
-    // left-side row identified by 'currentRowNumber' passed the filter.
-    bool currentRowPassed_{false};
+    // The outer row last added to 'passedOuterRows_'.
+    uint64_t lastPassedOuterRow_{kNoOuterRow};
   };
 
   /// Used to record both left and right join.

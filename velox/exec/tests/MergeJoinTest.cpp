@@ -637,46 +637,85 @@ TEST_F(MergeJoinTest, spillRestoreSplitBatchOnce) {
 }
 
 TEST_F(MergeJoinTest, spillReadsInnerBatchOncePerOuterBatch) {
-  const auto left =
-      makeRowVector({"t0"}, {makeFlatVector<int64_t>({1, 1, 1, 2})});
+  const auto left = makeRowVector(
+      {"t0", "t1"},
+      {makeFlatVector<int64_t>({1, 1, 1, 2}),
+       makeFlatVector<int64_t>({10, 11, 12, 20})});
   std::vector<RowVectorPtr> right;
   for (auto i = 0; i < 3; ++i) {
-    right.push_back(makeRowVector({"u0"}, {makeFlatVector<int64_t>({1, 1})}));
+    right.push_back(makeRowVector(
+        {"u0", "u1"},
+        {makeFlatVector<int64_t>({1, 1}),
+         makeFlatVector<int64_t>({2 * i + 1, 2 * i + 2})}));
   }
-  right.push_back(makeRowVector({"u0"}, {makeFlatVector<int64_t>({1, 2})}));
+  right.push_back(makeRowVector(
+      {"u0", "u1"},
+      {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({7, 8})}));
   createDuckDbTable("t", {left});
   createDuckDbTable("u", right);
 
-  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
-  core::PlanNodeId mergeJoinNodeId;
-  const auto plan =
-      PlanBuilder(planNodeIdGenerator)
-          .values({left})
-          .mergeJoin(
-              {"t0"},
-              {"u0"},
-              PlanBuilder(planNodeIdGenerator).values(right).planNode(),
-              "",
-              {"t0", "u0"})
-          .capturePlanNodeId(mergeJoinNodeId)
-          .planNode();
+  auto assertReadOnce = [&](core::JoinType joinType,
+                            const std::string& filter,
+                            const std::vector<std::string>& outputLayout,
+                            const std::string& sql) {
+    SCOPED_TRACE(fmt::format("joinType={} filter={}", joinType, filter));
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    core::PlanNodeId mergeJoinNodeId;
+    const auto plan =
+        PlanBuilder(planNodeIdGenerator)
+            .values({left})
+            .mergeJoin(
+                {"t0"},
+                {"u0"},
+                PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+                filter,
+                outputLayout,
+                joinType)
+            .capturePlanNodeId(mergeJoinNodeId)
+            .planNode();
 
-  const auto spillDirectory = TempDirectoryPath::create();
-  TestScopedSpillInjection scopedSpillInjection(100, ".*MergeJoin.*");
-  const auto task =
-      AssertQueryBuilder(plan, duckDbQueryRunner_)
-          .spillDirectory(spillDirectory->getPath())
-          .config(core::QueryConfig::kSpillEnabled, true)
-          .config(core::QueryConfig::kJoinSpillEnabled, true)
-          .assertResults("SELECT t0, u0 FROM t JOIN u ON t0 = u0");
+    const auto spillDirectory = TempDirectoryPath::create();
+    TestScopedSpillInjection scopedSpillInjection(100, ".*MergeJoin.*");
+    const auto task =
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .spillDirectory(spillDirectory->getPath())
+            .config(core::QueryConfig::kSpillEnabled, true)
+            .config(core::QueryConfig::kJoinSpillEnabled, true)
+            .config(core::QueryConfig::kPreferredOutputBatchRows, 2)
+            .assertResults(sql);
 
-  const auto stats = toPlanStats(task->taskStats());
-  const auto& joinStats = stats.at(mergeJoinNodeId);
-  // The first three right batches spill. All three left rows with key 1 come
-  // from one batch, so each spilled batch is read back once.
-  ASSERT_GT(joinStats.spilledBytes, 0);
-  ASSERT_EQ(
-      joinStats.customStats.at("spillReadBytes").sum, joinStats.spilledBytes);
+    const auto stats = toPlanStats(task->taskStats());
+    const auto& joinStats = stats.at(mergeJoinNodeId);
+    // The first three right batches spill. All three left rows with key 1
+    // come from one batch, so each spilled batch is read back once.
+    ASSERT_GT(joinStats.spilledBytes, 0);
+    ASSERT_EQ(
+        joinStats.customStats.at("spillReadBytes").sum,
+        joinStats.spilledBytes);
+  };
+
+  assertReadOnce(
+      core::JoinType::kInner,
+      "",
+      {"t0", "t1", "u0", "u1"},
+      "SELECT t0, t1, u0, u1 FROM t JOIN u ON t0 = u0");
+  // Filtered joins decide each left row only after all right batches.
+  assertReadOnce(
+      core::JoinType::kLeft,
+      "u1 % 2 = 0",
+      {"t0", "t1", "u0", "u1"},
+      "SELECT t0, t1, u0, u1 FROM t LEFT JOIN u ON t0 = u0 AND u1 % 2 = 0");
+  assertReadOnce(
+      core::JoinType::kLeftSemiFilter,
+      "u1 % 2 = 0",
+      {"t0", "t1"},
+      "SELECT t0, t1 FROM t WHERE t0 IN (SELECT u0 FROM u WHERE u1 % 2 = 0)");
+  assertReadOnce(
+      core::JoinType::kAnti,
+      "u1 > 100",
+      {"t0", "t1"},
+      "SELECT t0, t1 FROM t WHERE NOT EXISTS "
+      "(SELECT 1 FROM u WHERE t0 = u0 AND u1 > 100)");
 }
 
 TEST_F(MergeJoinTest, reclaimableBytesIncludeMatchBatches) {

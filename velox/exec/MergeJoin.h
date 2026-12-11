@@ -22,6 +22,7 @@
 #include <folly/container/F14Map.h>
 #include <folly/container/F14Set.h>
 
+#include "velox/common/memory/RawVector.h"
 #include "velox/exec/MergeSource.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/SpillFile.h"
@@ -325,11 +326,20 @@ class MergeJoin : public Operator {
   template <bool IsLeftJoin>
   bool addRowsToOutput();
 
-  // Adds the cross product one pair of outer and inner batches at a time, so
-  // each spilled inner batch is read once per outer batch instead of once per
-  // outer row. Returns true if the current output must be returned first.
+  // Processes one pair of outer and inner batches at a time. Semi joins skip
+  // outer rows that already passed the filter. Filtered outer and anti joins
+  // add provisional misses after processing each outer batch. Returns true
+  // if the current output must be returned first.
   template <bool IsLeftJoin>
   bool addBlocksToOutput();
+
+  // Adds 'outerRow' with nulls for the inner side as a provisional miss. See
+  // JoinTracker. Returns false if the current output must be returned first.
+  template <bool IsLeftJoin>
+  bool tryAddProvisionalOuterRow(
+      const RowVectorPtr& outerBatch,
+      vector_size_t outerRow,
+      uint64_t outerRowId);
 
   // Tries to add one row of output by writing to the indices of the output
   // dictionaries. By default, this operator returns dictionaries wrapped around
@@ -547,45 +557,40 @@ class MergeJoin : public Operator {
       const RowVectorPtr& output,
       vector_size_t numRows);
 
-  // As we populate the results of the join, we track whether a given
-  // output row is a result of a match between left and right sides or a miss.
-  // We use JoinTracker::addMatch and addMiss methods for that.
-  //
-  // The semantic of the filter is to include at least one left side row in the
-  // output after filters are applied. Therefore:
-  //
-  // 1. if left was a miss on the right side: just leave the current row as-is
-  // without even evaluating the filter (it would have to be added even if
-  // filters failed).
-  //
-  // 2. if left was a hit on the side: if at least one row from the key match
-  // passes the filter, leave them as-is. If none passed, add a new row with
-  // the right projections null (see `noMoreFilterResults()`).
-  //
-  // Specifically, once we have a batch of output, we evaluate the filter on a
-  // subset of rows which correspond to matches between left and right sides.
-  // There is no point evaluating filters on misses as these need to be
-  // included in the output regardless of whether filter passes or fails.
-  //
-  // We also track blocks of consecutive output rows that correspond to the
-  // same left-side row. If the filter passes on at least one row in such a
-  // block, we keep the subset of passing rows. However, if the filter failed
-  // on all rows in such a block, we add one of these rows back and update
-  // build-side columns to null.
+  // With spilled inner batches, matches of an outer row can be interleaved
+  // with those of other rows. Keep their IDs until the filter runs.
+  struct BatchTracker {
+    BatchTracker(vector_size_t numRows, memory::MemoryPool* pool)
+        : outerRowIds(numRows, pool), passedOuterRows_(*pool) {}
+
+    // Returns true on the first passing match of an outer row.
+    bool addPassed(vector_size_t outputIndex);
+    bool hasPassed(uint64_t outerRowId) const;
+
+    raw_vector<uint64_t> outerRowIds;
+
+   private:
+    uint64_t passedBatchId_{0};
+    std::vector<bool, memory::StlAllocator<bool>> passedOuterRows_;
+  };
+
+  // In row order, a run of consecutive candidates describes one outer row.
+  // Only spilled windows use a bitmap to track non-consecutive matches.
   struct JoinTracker {
+    std::optional<BatchTracker> batch;
+
     JoinTracker(vector_size_t numRows, memory::MemoryPool* pool)
         : matchingRows_{numRows, false} {
       leftRowNumbers_ = AlignedBuffer::allocate<vector_size_t>(numRows, pool);
       rawLeftRowNumbers_ = leftRowNumbers_->asMutable<vector_size_t>();
     }
 
-    // Records a row of output that corresponds to a match between a left-side
-    // row and a right-side row. Assigns synthetic number to uniquely identify
-    // the corresponding left-side row. The caller must call addMatch or
-    // addMiss method for each row of output in order, starting with the first
-    // row.
     void addMatch(uint64_t outerRowId, vector_size_t outputIndex) {
       matchingRows_.setValid(outputIndex, true);
+      if (batch) {
+        batch->outerRowIds[outputIndex] = outerRowId;
+        return;
+      }
       if (lastRowId_ != outerRowId) {
         ++lastLeftRowNumber_;
         lastRowId_ = outerRowId;
@@ -601,17 +606,12 @@ class MergeJoin : public Operator {
       return matchingRows_;
     }
 
-    // Records a row of output that corresponds to a left-side
-    // row that has no match on the right-side. The caller must call addMatch
-    // or addMiss method for each row of output in order, starting with the
-    // first row.
-    void addMiss(vector_size_t outputIndex) {
+    // An outer row ID marks a provisional miss in batch order.
+    void addMiss(vector_size_t outputIndex, uint64_t outerRowId = kNoOuterRow) {
       matchingRows_.setValid(outputIndex, false);
-      resetLastRow();
-    }
-
-    // Starts a new block of tracked rows after a miss or a new input batch.
-    void resetLastRow() {
+      if (batch) {
+        batch->outerRowIds[outputIndex] = outerRowId;
+      }
       lastRowId_ = kNoOuterRow;
     }
 
@@ -626,6 +626,13 @@ class MergeJoin : public Operator {
         bool passed,
         const TOnMiss& onMiss,
         const TOnMatch& onMatch) {
+      if (batch) {
+        if (passed) {
+          onMatch(outputIndex, batch->addPassed(outputIndex));
+        }
+        return;
+      }
+
       const auto rowNumber = rawLeftRowNumbers_[outputIndex];
       if (currentLeftRowNumber_ != rowNumber) {
         if (currentRow_ != -1 && !currentRowPassed_) {
@@ -696,8 +703,8 @@ class MergeJoin : public Operator {
     bool currentRowPassed_{false};
   };
 
-  /// Used to record both left and right join.
-  std::optional<JoinTracker> joinTracker_{std::nullopt};
+  // Tracks matches for filtered non-inner joins and unfiltered anti joins.
+  std::optional<JoinTracker> joinTracker_;
 
   // Indices buffer used by the output dictionaries. All projection from the
   // left share `leftIndices_`, and projections in the right share

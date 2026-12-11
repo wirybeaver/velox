@@ -318,9 +318,6 @@ void MergeJoin::addInput(RowVectorPtr input) {
   // TODO: support selective lazy loading both sides.
   loadLazyReclaimable(input_);
   leftRowIndex_ = 0;
-  if (joinTracker_) {
-    joinTracker_->resetLastRow();
-  }
 }
 
 // static
@@ -992,6 +989,10 @@ bool MergeJoin::addBlocksToOutput() {
   auto& inner = IsLeftJoin ? *rightMatch_ : *leftMatch_;
   // Cursors are set together and point at the next pair to add.
   const auto firstOuterIndex = outer.cursor ? outer.cursor->batchIndex : 0;
+  const bool filteredSemi = isSemiFilterJoin(joinType_);
+  const bool addsProvisionalMisses = filter_ && joinTracker_ && !filteredSemi;
+  const auto numInnerBatches = inner.inputs.size();
+
   for (auto outerIndex = firstOuterIndex; outerIndex < outer.inputs.size();
        ++outerIndex) {
     const auto [outerBegin, outerEnd] = outer.rowRange(outerIndex);
@@ -1004,16 +1005,43 @@ bool MergeJoin::addBlocksToOutput() {
     const bool resumeOuter = outer.cursor && outerIndex == firstOuterIndex;
     const auto firstInnerIndex = resumeOuter ? inner.cursor->batchIndex : 0;
 
-    for (auto innerIndex = firstInnerIndex; innerIndex < inner.inputs.size();
+    // Only a resumed semi join can have passing rows from a previous output.
+    auto nextOuterRow = [&](vector_size_t row) {
+      if (filteredSemi && resumeOuter) {
+        while (
+            row < outerEnd &&
+            joinTracker_->batch->hasPassed(rowId(outerId, row - outerBegin))) {
+          ++row;
+        }
+      }
+      return row;
+    };
+
+    for (auto innerIndex = firstInnerIndex; innerIndex < numInnerBatches;
          ++innerIndex) {
       const auto [innerBegin, innerEnd] = inner.rowRange(innerIndex);
       if (innerBegin >= innerEnd) {
         continue;
       }
-      const auto& innerBatch = matchInput(inner, innerIndex);
       const bool resume = resumeOuter && innerIndex == firstInnerIndex;
-      auto outerRow = resume ? outer.cursor->rowIndex : outerBegin;
-      auto innerRow = resume ? inner.cursor->rowIndex : innerBegin;
+      const auto startRow = resume ? outer.cursor->rowIndex : outerBegin;
+      auto outerRow = nextOuterRow(startRow);
+      if (outerRow == outerEnd) {
+        // On resume we may have checked only a suffix of the outer batch.
+        if (startRow == outerBegin) {
+          break;
+        }
+        continue;
+      }
+      auto innerRow =
+          resume && outerRow == startRow ? inner.cursor->rowIndex : innerBegin;
+      // Filter the full output before reading another spilled batch.
+      if (output_ && outputSize_ == outputBatchSize_) {
+        outer.setCursor(outerIndex, outerRow);
+        inner.setCursor(innerIndex, innerRow);
+        return true;
+      }
+      const auto& innerBatch = matchInput(inner, innerIndex);
 
       const auto& leftBatch = IsLeftJoin ? outerBatch : innerBatch;
       const auto& rightBatch = IsLeftJoin ? innerBatch : outerBatch;
@@ -1024,8 +1052,11 @@ bool MergeJoin::addBlocksToOutput() {
         return true;
       }
 
-      for (; outerRow < outerEnd; ++outerRow, innerRow = innerBegin) {
-        const auto outerRowId = rowId(outerId, outerRow);
+      for (; outerRow < outerEnd;
+           outerRow = nextOuterRow(outerRow + 1), innerRow = innerBegin) {
+        // Each match has its own batch ID. Index the bitmap from the start
+        // of the match, which may be partway through the input batch.
+        const auto outerRowId = rowId(outerId, outerRow - outerBegin);
         for (; innerRow < innerEnd; ++innerRow) {
           const auto leftRow = IsLeftJoin ? outerRow : innerRow;
           const auto rightRow = IsLeftJoin ? innerRow : outerRow;
@@ -1043,8 +1074,54 @@ bool MergeJoin::addBlocksToOutput() {
         }
       }
     }
+
+    if (!addsProvisionalMisses) {
+      continue;
+    }
+    // An inner cursor past the last batch resumes the provisional misses.
+    auto outerRow = resumeOuter && firstInnerIndex == numInnerBatches
+        ? outer.cursor->rowIndex
+        : outerBegin;
+    for (; outerRow < outerEnd; ++outerRow) {
+      const auto outerRowId = rowId(outerId, outerRow - outerBegin);
+      // A match in an output batch returned earlier has passed.
+      if (joinTracker_->batch->hasPassed(outerRowId)) {
+        continue;
+      }
+      if (!tryAddProvisionalOuterRow<IsLeftJoin>(
+              outerBatch, outerRow, outerRowId)) {
+        outer.setCursor(outerIndex, outerRow);
+        inner.setCursor(numInnerBatches, 0);
+        return true;
+      }
+    }
   }
   return false;
+}
+
+template <bool IsLeftJoin>
+bool MergeJoin::tryAddProvisionalOuterRow(
+    const RowVectorPtr& outerBatch,
+    vector_size_t outerRow,
+    uint64_t outerRowId) {
+  const bool outputReady = IsLeftJoin ? prepareOutput(outerBatch, nullptr)
+                                      : prepareOutput(currentLeft_, outerBatch);
+  if (outputReady) {
+    output_->resize(outputSize_);
+    return false;
+  }
+  if (outputSize_ == outputBatchSize_) {
+    return false;
+  }
+
+  if constexpr (IsLeftJoin) {
+    addLeftRowWithNullRight(outerRow);
+  } else {
+    addRightRowWithNullLeft(outerBatch, outerRow);
+  }
+  joinTracker_->addMiss(outputSize_, outerRowId);
+  ++outputSize_;
+  return true;
 }
 
 template <bool IsLeftJoin>
@@ -1066,10 +1143,22 @@ bool MergeJoin::addToOutputImpl() {
   // same order so the cursors still identify the next pair of rows.
   const auto& inner = IsLeftJoin ? *rightMatch_ : *leftMatch_;
   if (!inner.cursor) {
-    // Filtered outer, semi and anti joins need consecutive matches. A semi
-    // join without a filter needs only the last inner row.
-    useBatchOrder_ = inner.hasSpilled && !(filter_ && joinTracker_) &&
-        !isSemiFilterJoin(joinType_);
+    const bool batchOrder =
+        inner.hasSpilled && (filter_ || !isSemiFilterJoin(joinType_));
+    if (filter_ && joinTracker_ && batchOrder != useBatchOrder_) {
+      // Finish filtering the previous key before changing trackers.
+      if (output_) {
+        output_->resize(outputSize_);
+        return true;
+      }
+      if (batchOrder) {
+        joinTracker_->batch.emplace(
+            std::max(outputBatchSize_, preferredOutputBatchRows_), pool());
+      } else {
+        joinTracker_->batch.reset();
+      }
+    }
+    useBatchOrder_ = batchOrder;
   }
   if (useBatchOrder_ ? addBlocksToOutput<IsLeftJoin>()
                      : addRowsToOutput<IsLeftJoin>()) {
@@ -1103,7 +1192,7 @@ bool MergeJoin::addToOutputImpl() {
 
   leftMatch_.reset();
   resetRightMatch();
-  return outputSize_ == outputBatchSize_;
+  return output_ != nullptr && outputSize_ == outputBatchSize_;
 }
 
 void MergeJoin::appendProvisionalRightRow(
@@ -1202,6 +1291,31 @@ vector_size_t firstNonNull(
   return rowVector->size();
 }
 } // namespace
+
+bool MergeJoin::BatchTracker::addPassed(vector_size_t outputIndex) {
+  const auto id = outerRowIds[outputIndex];
+  const auto batchId = id >> 32;
+  const auto row = static_cast<uint32_t>(id);
+  // Advance in filter order. The previous batch's last candidates may
+  // still be pending when output generation moves to the next batch.
+  if (batchId != passedBatchId_) {
+    passedBatchId_ = batchId;
+    passedOuterRows_.clear();
+  }
+  if (row >= passedOuterRows_.size()) {
+    passedOuterRows_.resize(row + 1);
+  } else if (passedOuterRows_[row]) {
+    return false;
+  }
+  passedOuterRows_[row] = true;
+  return true;
+}
+
+bool MergeJoin::BatchTracker::hasPassed(uint64_t outerRowId) const {
+  const auto row = static_cast<uint32_t>(outerRowId);
+  return (outerRowId >> 32) == passedBatchId_ &&
+      row < passedOuterRows_.size() && passedOuterRows_[row];
+}
 
 RowVectorPtr MergeJoin::filterOutputForAntiJoin(const RowVectorPtr& output) {
   const auto numRows = output->size();
@@ -1933,6 +2047,10 @@ RowVectorPtr MergeJoin::applyFilter(const RowVectorPtr& output) {
 
         joinTracker_->processFilterResult(i, passed, onMiss, onMatch);
       } else {
+        const auto& batch = joinTracker_->batch;
+        if (batch && batch->hasPassed(batch->outerRowIds[i])) {
+          continue;
+        }
         if (rawIsProvisionalRightRow_ && rawIsProvisionalRightRow_[i] &&
             matchedRightRowIds_.contains(rawRightRowIds_[i])) {
           continue;
@@ -1942,7 +2060,7 @@ RowVectorPtr MergeJoin::applyFilter(const RowVectorPtr& output) {
       }
     }
 
-    if (filterRows.hasSelections()) {
+    if (!joinTracker_->batch && filterRows.hasSelections()) {
       // Filter state can span output batches only while the same outer row
       // continues.
       const auto& match =
@@ -2056,12 +2174,14 @@ void MergeJoin::finishDrain() {
   matchedRightRowIds_.clear();
   if (joinTracker_.has_value()) {
     joinTracker_->reset();
+    useBatchOrder_ = false;
   }
   Operator::finishDrain();
 }
 
 void MergeJoin::JoinTracker::reset() {
-  resetLastRow();
+  batch.reset();
+  lastRowId_ = kNoOuterRow;
   lastLeftRowNumber_ = 0;
   currentRow_ = -1;
   currentLeftRowNumber_ = -1;

@@ -309,7 +309,8 @@ SerializedPageFileReader::SerializedPageFileReader(
     std::unique_ptr<VectorSerde::Options> readOptions,
     memory::MemoryPool* pool,
     folly::Executor* readAheadExecutor,
-    IoStats* ioStats)
+    IoStats* ioStats,
+    std::optional<common::Region> region)
     : readOptions_(std::move(readOptions)),
       pool_(pool),
       serde_(serde),
@@ -318,7 +319,7 @@ SerializedPageFileReader::SerializedPageFileReader(
   auto file =
       fs->openFileForRead(path, filesystems::FileOptions{.stats = ioStats});
   input_ = std::make_unique<common::FileInputStream>(
-      std::move(file), bufferSize, pool_, readAheadExecutor);
+      std::move(file), bufferSize, pool_, readAheadExecutor, region);
 }
 
 bool SerializedPageFileReader::nextBatch(RowVectorPtr& rowVector) {

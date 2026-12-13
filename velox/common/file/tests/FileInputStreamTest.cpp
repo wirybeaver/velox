@@ -321,6 +321,19 @@ class FileInputStreamTest : public testing::Test {
   std::shared_ptr<filesystems::FileSystem> fs_;
 };
 
+TEST_F(FileInputStreamTest, readAheadWithinRegion) {
+  common::FileInputStream stream(
+      std::make_unique<DeferredReadFile>("before12345after", false),
+      /*bufferSize=*/3,
+      pool_.get(),
+      /*readAheadExecutor=*/nullptr,
+      common::Region{6, 5});
+  EXPECT_EQ(stream.nextView(5), "123");
+  EXPECT_EQ(stream.nextView(5), "45");
+  EXPECT_TRUE(stream.atEnd());
+  EXPECT_EQ(stream.stats().readBytes, 5);
+}
+
 TEST_F(FileInputStreamTest, stats) {
   struct {
     size_t streamSize;

@@ -436,13 +436,21 @@ const RowVectorPtr& MergeJoin::matchInput(Match& match, size_t batchIndex) {
   // original order before resuming output.
   RowVectorPtr restoredInput;
   vector_size_t offset{0};
-  for (const auto& file : batch.spillFiles) {
+  for (auto i = batch.begin.fileIndex; i <= batch.end.fileIndex; ++i) {
+    const auto& file = match.spillFiles[i];
+    const auto begin = i == batch.begin.fileIndex ? batch.begin.offset : 0;
+    const auto end = i == batch.end.fileIndex ? batch.end.offset : file.size;
+    if (begin == end) {
+      // The writer rolled over before the first page of this batch.
+      continue;
+    }
     auto reader = SpillReadFile::create(
         file,
         spillConfig_->readBufferSize,
         pool(),
         /*readAheadExecutor=*/nullptr,
-        spillStats_.get());
+        spillStats_.get(),
+        common::Region{begin, end - begin});
     RowVectorPtr input;
     while (reader->nextBatch(input)) {
       const auto numRows = input->size();
@@ -467,20 +475,6 @@ const RowVectorPtr& MergeJoin::matchInput(Match& match, size_t batchIndex) {
 bool MergeJoin::isInputReclaimable(const RowVectorPtr& input) const {
   return input != nullptr && input != input_ && input != rightInput_ &&
       input != currentLeft_ && input != currentRight_;
-}
-
-void MergeJoin::spillMatchBatch(Match::Batch& batch) {
-  NoRowContainerSpiller spiller(
-      asRowType(batch.input->type()),
-      std::nullopt,
-      HashBitRange{},
-      spillConfig(),
-      spillStats_.get());
-  spiller.spill(SpillPartitionId(0), batch.input);
-
-  SpillPartitionSet partitions;
-  spiller.finishSpill(partitions);
-  batch.spillFiles = partitions.begin()->second->files();
 }
 
 void MergeJoin::updateBufferedBytes() {
@@ -508,29 +502,58 @@ void MergeJoin::reclaim(
       folly::makeGuard([&]() { pool()->release(); });
 
   // Access match windows while the task is paused.
-  for (auto* match : {&leftMatch_, &rightMatch_}) {
-    if (!match->has_value()) {
-      continue;
-    }
-    auto& inputs = (*match)->inputs;
-    if (isInputReclaimable((*match)->restoredInput)) {
-      (*match)->restoredInput.reset();
-    }
-    // findEndOfMatch() compares the next input against the last batch of an
-    // open match. Keep it in memory so that comparison never reads from disk.
-    const auto numSpillable =
-        (*match)->complete ? inputs.size() : inputs.size() - 1;
-    for (size_t i = 0; i < numSpillable; ++i) {
-      auto& batch = inputs[i];
-      if (isInputReclaimable(batch.input)) {
-        spillMatchBatch(batch);
-        (*match)->hasSpilled = true;
-        (*match)->bufferedBytes -= batch.bytes;
-        batch.input.reset();
-      }
-    }
+  if (leftMatch_) {
+    spillMatch(*leftMatch_);
+  }
+  if (rightMatch_) {
+    spillMatch(*rightMatch_);
   }
   updateBufferedBytes();
+}
+
+void MergeJoin::spillMatch(Match& match) {
+  auto& inputs = match.inputs;
+  if (isInputReclaimable(match.restoredInput)) {
+    match.restoredInput.reset();
+  }
+  // findEndOfMatch() compares the next input against the last batch of an
+  // open match. Keep it in memory so that comparison never reads from disk.
+  const auto numSpillable = match.complete ? inputs.size() : inputs.size() - 1;
+  // Keep a writer open for this side until reclaim completes. Flush at
+  // batch boundaries so a seek never lands inside a serialized page.
+  const SpillPartitionId partitionId(0);
+  std::optional<NoRowContainerSpiller> spiller;
+  auto& files = match.spillFiles;
+  SpillFilePosition position{files.size(), 0};
+  for (size_t i = 0; i < numSpillable; ++i) {
+    auto& batch = inputs[i];
+    if (!isInputReclaimable(batch.input)) {
+      continue;
+    }
+    if (!spiller) {
+      spiller.emplace(
+          asRowType(batch.input->type()),
+          std::nullopt,
+          HashBitRange{},
+          spillConfig(),
+          spillStats_.get());
+    }
+    batch.begin = position;
+    position = spiller->spillBatch(partitionId, batch.input);
+    position.fileIndex += files.size();
+    batch.end = position;
+    match.bufferedBytes -= batch.bytes;
+    batch.input.reset();
+  }
+  if (spiller) {
+    SpillPartitionSet partitions;
+    spiller->finishSpill(partitions);
+    auto newFiles = partitions.at(partitionId)->files();
+    files.insert(
+        files.end(),
+        std::make_move_iterator(newFiles.begin()),
+        std::make_move_iterator(newFiles.end()));
+  }
 }
 
 inline void addNull(
@@ -1133,7 +1156,7 @@ bool MergeJoin::addToOutputImpl() {
   const auto& inner = IsLeftJoin ? *rightMatch_ : *leftMatch_;
   if (!inner.cursor) {
     const bool batchOrder =
-        inner.hasSpilled && (filter_ || !isSemiFilterJoin(joinType_));
+        !inner.spillFiles.empty() && (filter_ || !isSemiFilterJoin(joinType_));
     if (filter_ && joinTracker_ && batchOrder != useBatchOrder_) {
       // Finish filtering the previous key before changing trackers.
       if (output_) {
@@ -1157,7 +1180,7 @@ bool MergeJoin::addToOutputImpl() {
   if constexpr (IsLeftJoin) {
     if (rightTracker_) {
       // Finish filtering before deciding which spilled batches to read again.
-      if (rightMatch_->hasSpilled && output_) {
+      if (!rightMatch_->spillFiles.empty() && output_) {
         provisionalRightOutputCursor_.emplace();
         output_->resize(outputSize_);
         return true;

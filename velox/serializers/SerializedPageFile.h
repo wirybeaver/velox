@@ -227,7 +227,7 @@ class SerializedPageFileReader {
   /// instance to use. 'readOptions' specifies the deserialization options.
   /// 'pool' is used for buffering. 'readAheadExecutor' is not owned and must
   /// outlive this reader. 'ioStats' is used to collect filesystem I/O stats
-  /// such as wsServiceTime.
+  /// such as wsServiceTime. 'region' must start and end on page boundaries.
   SerializedPageFileReader(
       const std::string& path,
       uint64_t bufferSize,
@@ -236,7 +236,8 @@ class SerializedPageFileReader {
       std::unique_ptr<VectorSerde::Options> readOptions,
       memory::MemoryPool* pool,
       folly::Executor* readAheadExecutor,
-      IoStats* ioStats);
+      IoStats* ioStats,
+      std::optional<common::Region> region = std::nullopt);
 
   virtual ~SerializedPageFileReader() = default;
 

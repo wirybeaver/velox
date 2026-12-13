@@ -200,8 +200,9 @@ class MergeJoin : public Operator {
       // Retained size of 'input'. Set only when spilling is enabled.
       uint64_t bytes{0};
 
-      // Written once and reused whenever the batch is read back.
-      SpillFiles spillFiles;
+      // Byte range in the match's spill files. A batch may span files.
+      SpillFilePosition begin;
+      SpillFilePosition end;
 
       // Number of rows in preceding batches of this match.
       uint64_t rowOffset{0};
@@ -213,7 +214,7 @@ class MergeJoin : public Operator {
     // Retained bytes of buffered batches that have not been spilled.
     uint64_t bufferedBytes{0};
 
-    bool hasSpilled{false};
+    SpillFiles spillFiles;
 
     // Keeps the last spill read across output calls. At most one batch per
     // side is cached, independent of the match window size.
@@ -292,8 +293,8 @@ class MergeJoin : public Operator {
   // Identifies buffered batches not used by the input or output in progress.
   bool isInputReclaimable(const RowVectorPtr& input) const;
 
-  // Writes an input batch to disk and saves the file metadata for re-reading.
-  void spillMatchBatch(Match::Batch& batch);
+  // Spills the reclaimable batches of one side to a shared set of files.
+  void spillMatch(Match& match);
 
   // Publishes the combined size of the match windows to the arbitrator.
   void updateBufferedBytes();

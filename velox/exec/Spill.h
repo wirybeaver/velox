@@ -651,6 +651,11 @@ class SpillState {
   /// data written so far.
   void finishFile(const SpillPartitionId& id);
 
+  /// Flushes the last batch appended to this partition without closing it.
+  SpillFilePosition finishBatch(const SpillPartitionId& id) {
+    return partitionWriter(id)->finishBatch();
+  }
+
   /// Returns the current number of finished files from a given partition.
   ///
   /// NOTE: the function returns zero if the state has finished or the

@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "velox/buffer/Buffer.h"
 #include "velox/common/base/AsyncSource.h"
@@ -32,11 +33,14 @@ class FileInputStream : public ByteInputStream {
   /// files that support asynchronous reads. The executor must outlive the
   /// stream. Requires pending file I/O to make progress independently of calls
   /// that read or destroy the stream.
+  /// If 'region' is set, offsets are relative to its start and reads stop at
+  /// its end, including read-ahead.
   FileInputStream(
       std::unique_ptr<ReadFile>&& file,
       uint64_t bufferSize,
       memory::MemoryPool* pool,
-      folly::Executor* readAheadExecutor = nullptr);
+      folly::Executor* readAheadExecutor = nullptr,
+      std::optional<Region> region = std::nullopt);
 
   ~FileInputStream() override;
 
@@ -116,6 +120,7 @@ class FileInputStream : public ByteInputStream {
   void updateStats(uint64_t readBytes, uint64_t readTimeNs);
 
   const std::unique_ptr<ReadFile> file_;
+  const uint64_t startOffset_;
   const uint64_t fileSize_;
   const uint64_t bufferSize_;
   memory::MemoryPool* const pool_;

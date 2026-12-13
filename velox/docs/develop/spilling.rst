@@ -547,8 +547,10 @@ an output batch, it skips rows whose bits are set. If all rows in the outer
 batch have matched, it can skip the remaining inner batches entirely.
 
 Outer and anti joins wait until they have checked all inner batches before
-emitting unmatched outer rows. A full join with a filter also tracks matched
-right rows separately and scans the right batches again to emit unmatched ones.
+emitting unmatched outer rows. A filtered full join also needs to emit
+unmatched right rows. A right row can match any left batch, so the join
+keeps one bit per right row for the entire key. Once it has checked all
+left batches, it can skip reading any right batch whose rows all matched.
 
 Sort merge join spilling is currently enabled only in tests.
 

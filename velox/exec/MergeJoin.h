@@ -20,7 +20,6 @@
 #include <utility>
 
 #include <folly/container/F14Map.h>
-#include <folly/container/F14Set.h>
 
 #include "velox/common/memory/RawVector.h"
 #include "velox/exec/MergeSource.h"
@@ -203,6 +202,9 @@ class MergeJoin : public Operator {
 
       // Written once and reused whenever the batch is read back.
       SpillFiles spillFiles;
+
+      // Number of rows in preceding batches of this match.
+      uint64_t rowOffset{0};
     };
 
     // One or more batches of inputs that contain rows with matching keys.
@@ -249,6 +251,11 @@ class MergeJoin : public Operator {
     // A position to continue producing output from. Set if complete set of
     // rows with matching keys didn't fit into output batch.
     std::optional<Cursor> cursor;
+
+    // Dense index in the match window for filtered full joins.
+    uint64_t rowNumber(size_t batchIndex, vector_size_t row) const {
+      return inputs[batchIndex].rowOffset + row - startRowIndex;
+    }
 
     // A convenience method to set or update 'cursor'.
     void setCursor(size_t batchIndex, vector_size_t rowIndex) {
@@ -371,7 +378,7 @@ class MergeJoin : public Operator {
 
   // Appends one provisional right-only row for full join + filter: copies the
   // right-side values, fills the left-side projections with nulls, records the
-  // row as a miss in JoinTracker, and stores the encoded rightRowId so that
+  // row as a miss in JoinTracker, and stores the right row index so that
   // applyFilter() can later decide whether to keep or drop this row.
   void appendProvisionalRightRow(
       const RowVectorPtr& rightBatch,
@@ -384,8 +391,7 @@ class MergeJoin : public Operator {
   //
   // This method appends such right-side rows as provisional output rows: it
   // writes the right projections, sets left projections to null, and marks the
-  // row via rawIsProvisionalRightRow_. Rows whose ids are present in
-  // matchedRightRowIds_ are skipped.
+  // row for filtering. Skip rows that already passed in an earlier output.
   //
   // Returns true if the current output vector needs to be returned first
   // (e.g. output buffer switch or output batch full). In that case it records
@@ -715,15 +721,30 @@ class MergeJoin : public Operator {
   vector_size_t* rawLeftOutputIndices_;
   vector_size_t* rawRightOutputIndices_;
 
-  // Per-output-row metadata used by full join + filter to decide whether a
-  // provisional right-only row should be kept or dropped after filter
-  // evaluation.
-  BufferPtr rightRowIds_;
-  // Encoded stable identity of the corresponding right-side row.
-  uint64_t* rawRightRowIds_{nullptr};
-  BufferPtr isProvisionalRightRow_;
-  // 1 if the output row is a provisional right-only row, 0 otherwise.
-  uint8_t* rawIsProvisionalRightRow_{nullptr};
+  // Filtered full joins revisit the same right rows for every left batch.
+  // Track passing rows by their position in the right match window.
+  struct RightTracker {
+    RightTracker(vector_size_t numRows, memory::MemoryPool* pool)
+        : rows(numRows, pool), passed(*pool) {}
+
+    // A single output can contain several keys. Reset the bitmap in filter
+    // order at the first pair of each key, whose right index is always zero.
+    static constexpr uint64_t kFirstPair = UINT64_MAX - 1;
+    static constexpr uint64_t kNoRightRow = UINT64_MAX;
+
+    void addMatch(vector_size_t index, uint64_t row);
+    void processFilterResult(vector_size_t index, bool pass);
+
+    bool hasPassed(uint64_t row) const {
+      return row < passed.size() && passed[row];
+    }
+
+    raw_vector<uint64_t> rows;
+    std::vector<bool, memory::StlAllocator<bool>> passed;
+    bool firstPair{true};
+  };
+
+  std::optional<RightTracker> rightTracker_;
 
   // Stores the current left and right vectors being used by the output
   // dictionaries.
@@ -835,10 +856,6 @@ class MergeJoin : public Operator {
   // Resume position for emitting provisional right-only rows for the current
   // rightMatch_ when the output batch fills up mid-way.
   std::optional<ProvisionalRightOutputCursor> provisionalRightOutputCursor_;
-  // Set of encoded rightRowId values that have at least one passing match in
-  // the current equal-key window. Used to drop provisional right-only rows for
-  // right-side rows that are already matched after filter evaluation.
-  folly::F14FastSet<uint64_t> matchedRightRowIds_;
 
   RowVectorPtr output_;
 

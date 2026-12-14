@@ -688,6 +688,12 @@ TEST_F(MergeJoinTest, spillReadsInnerBatchOncePerOuterBatch) {
 
   checkSpillReads(
       core::JoinType::kInner, "", "SELECT t0, t1 FROM t JOIN u ON t0 = u0");
+  // Every right row has a match. Emitting unmatched right rows must not
+  // reread the spilled batches.
+  checkSpillReads(
+      core::JoinType::kFull,
+      "t1 <= u1",
+      "SELECT t0, t1 FROM t FULL OUTER JOIN u ON t0 = u0 AND t1 <= u1");
   checkSpillReads(
       core::JoinType::kLeftSemiFilter,
       "t1 <= u1",

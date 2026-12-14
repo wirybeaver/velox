@@ -16,7 +16,6 @@
 #include "velox/exec/MergeJoin.h"
 
 #include <folly/ScopeGuard.h>
-#include <folly/container/F14Set.h>
 #include <algorithm>
 
 #include "velox/common/memory/MemoryArbitrator.h"
@@ -218,6 +217,10 @@ void MergeJoin::initialize() {
         std::max(outputBatchSize_, preferredOutputBatchRows_), pool());
   }
 
+  if (isFullJoin(joinType_) && filter_) {
+    rightTracker_.emplace(
+        std::max(outputBatchSize_, preferredOutputBatchRows_), pool());
+  }
   joinNode_.reset();
 }
 
@@ -397,6 +400,10 @@ bool MergeJoin::findEndOfMatch(
 
 void MergeJoin::addInputToMatch(Match& match, const RowVectorPtr& input) {
   match.inputs.push_back({nextMatchBatchId_++, input, input->size()});
+  if (rightTracker_ && match.inputs.size() > 1) {
+    const auto& previous = match.inputs[match.inputs.size() - 2];
+    match.inputs.back().rowOffset = previous.rowOffset + previous.numRows;
+  }
   // A match contained in the current input cannot release that input.
   if (!canSpill() || match.complete) {
     return;
@@ -561,9 +568,8 @@ void MergeJoin::addLeftRowWithNullRight(vector_size_t leftRow) {
         outputBatchSize_,
         currentRight_);
   }
-  if (rawRightRowIds_ != nullptr) {
-    rawRightRowIds_[outputSize_] = 0;
-    rawIsProvisionalRightRow_[outputSize_] = 0;
+  if (rightTracker_) {
+    rightTracker_->rows[outputSize_] = RightTracker::kNoRightRow;
   }
 }
 
@@ -593,9 +599,8 @@ void MergeJoin::addRightRowWithNullLeft(
         outputBatchSize_,
         currentLeft_);
   }
-  if (rawRightRowIds_ != nullptr) {
-    rawRightRowIds_[outputSize_] = 0;
-    rawIsProvisionalRightRow_[outputSize_] = 0;
+  if (rightTracker_) {
+    rightTracker_->rows[outputSize_] = RightTracker::kNoRightRow;
   }
 }
 
@@ -680,10 +685,9 @@ bool MergeJoin::tryAddOutputRow(
     return false;
   }
 
-  if (rawRightRowIds_ != nullptr) {
-    rawRightRowIds_[outputSize_] =
-        rowId(rightMatch_->inputs[rightBatchIndex].id, rightRow);
-    rawIsProvisionalRightRow_[outputSize_] = 0;
+  if (rightTracker_) {
+    rightTracker_->addMatch(
+        outputSize_, rightMatch_->rowNumber(rightBatchIndex, rightRow));
   }
 
   // All left side projections share the same dictionary indices (leftIndices_).
@@ -830,19 +834,6 @@ bool MergeJoin::prepareOutput(
   outputFlatMapCopies_.assign(outputType_->size(), {});
   filterFlatMapCopies_.assign(
       filter_ != nullptr ? filterInputType_->size() : 0, {});
-
-  if (isFullJoin(joinType_) && filter_) {
-    rightRowIds_ = AlignedBuffer::allocate<uint64_t>(outputBatchSize_, pool());
-    rawRightRowIds_ = rightRowIds_->asMutable<uint64_t>();
-    isProvisionalRightRow_ =
-        AlignedBuffer::allocate<uint8_t>(outputBatchSize_, pool());
-    rawIsProvisionalRightRow_ = isProvisionalRightRow_->asMutable<uint8_t>();
-  } else {
-    rightRowIds_.reset();
-    rawRightRowIds_ = nullptr;
-    isProvisionalRightRow_.reset();
-    rawIsProvisionalRightRow_ = nullptr;
-  }
 
   if (filterInput_ != nullptr) {
     for (auto i = 0; i < filterInputType_->size(); ++i) {
@@ -1127,15 +1118,13 @@ bool MergeJoin::tryAddProvisionalOuterRow(
 template <bool IsLeftJoin>
 bool MergeJoin::addToOutputImpl() {
   if constexpr (IsLeftJoin) {
-    if (isFullJoin(joinType_) && filter_ &&
-        provisionalRightOutputCursor_.has_value()) {
+    if (provisionalRightOutputCursor_) {
       if (appendProvisionalRightRows()) {
         return true;
       }
-      matchedRightRowIds_.clear();
       leftMatch_.reset();
       resetRightMatch();
-      return outputSize_ == outputBatchSize_;
+      return output_ && outputSize_ == outputBatchSize_;
     }
   }
 
@@ -1166,11 +1155,16 @@ bool MergeJoin::addToOutputImpl() {
   }
 
   if constexpr (IsLeftJoin) {
-    if (isFullJoin(joinType_) && filter_) {
+    if (rightTracker_) {
+      // Finish filtering before deciding which spilled batches to read again.
+      if (rightMatch_->hasSpilled && output_) {
+        provisionalRightOutputCursor_.emplace();
+        output_->resize(outputSize_);
+        return true;
+      }
       if (appendProvisionalRightRows()) {
         return true;
       }
-      matchedRightRowIds_.clear();
     }
 
     if (!leftMatch_->complete && canStreamLeftSide()) {
@@ -1204,9 +1198,7 @@ void MergeJoin::appendProvisionalRightRow(
     joinTracker_->addMiss(outputSize_);
   }
 
-  VELOX_CHECK_NOT_NULL(rawRightRowIds_);
-  rawRightRowIds_[outputSize_] = rightRowId;
-  rawIsProvisionalRightRow_[outputSize_] = 1;
+  rightTracker_->rows[outputSize_] = rightRowId;
 
   ++outputSize_;
 }
@@ -1228,17 +1220,18 @@ bool MergeJoin::appendProvisionalRightRows() {
       : rightMatch_->startRowIndex;
 
   for (; rightBatchIndex < numRightBatches; ++rightBatchIndex) {
-    const auto rightBatch = matchInput(*rightMatch_, rightBatchIndex);
+    RowVectorPtr rightBatch;
     const auto [batchStartRow, batchEndRow] =
         rightMatch_->rowRange(rightBatchIndex);
 
     for (auto row = std::max(batchStartRow, rightRowIndex); row < batchEndRow;
          ++row) {
-      const uint64_t rightRowIdValue =
-          rowId(rightMatch_->inputs[rightBatchIndex].id, row);
-      if (!matchedRightRowIds_.empty() &&
-          matchedRightRowIds_.contains(rightRowIdValue)) {
+      const auto rightRow = rightMatch_->rowNumber(rightBatchIndex, row);
+      if (rightTracker_->hasPassed(rightRow)) {
         continue;
+      }
+      if (!rightBatch) {
+        rightBatch = matchInput(*rightMatch_, rightBatchIndex);
       }
 
       if (prepareOutput(currentLeft_, rightBatch)) {
@@ -1253,7 +1246,7 @@ bool MergeJoin::appendProvisionalRightRows() {
             ProvisionalRightOutputCursor{rightBatchIndex, row};
         return true;
       }
-      appendProvisionalRightRow(rightBatch, row, rightRowIdValue);
+      appendProvisionalRightRow(rightBatch, row, rightRow);
     }
 
     rightRowIndex = 0;
@@ -1291,6 +1284,33 @@ vector_size_t firstNonNull(
   return rowVector->size();
 }
 } // namespace
+
+void MergeJoin::RightTracker::addMatch(vector_size_t index, uint64_t row) {
+  if (firstPair) {
+    // Do not skip right rows based on matches of the previous key.
+    passed.clear();
+    firstPair = false;
+    rows[index] = kFirstPair;
+  } else {
+    rows[index] = row;
+  }
+}
+
+void MergeJoin::RightTracker::processFilterResult(
+    vector_size_t index,
+    bool pass) {
+  auto row = rows[index];
+  if (row == kFirstPair) {
+    passed.clear();
+    row = 0;
+  }
+  if (pass) {
+    if (row >= passed.size()) {
+      passed.resize(row + 1);
+    }
+    passed[row] = true;
+  }
+}
 
 bool MergeJoin::BatchTracker::addPassed(vector_size_t outputIndex) {
   const auto id = outerRowIds[outputIndex];
@@ -1639,9 +1659,8 @@ RowVectorPtr MergeJoin::doGetOutput() {
       rightMatch_->complete = rightEndRow < rightInput_->size();
       addInputToMatch(*rightMatch_, rightInput_);
 
-      if (isFullJoin(joinType_) && filter_) {
-        matchedRightRowIds_.clear();
-        provisionalRightOutputCursor_.reset();
+      if (rightTracker_) {
+        rightTracker_->firstPair = true;
       }
 
       // Track matched rows for this key match.
@@ -2001,8 +2020,8 @@ RowVectorPtr MergeJoin::applyFilter(const RowVectorPtr& output) {
     const auto& filterRows = joinTracker_->matchingRows(numRows);
     if (filterRows.hasSelections()) {
       evaluateFilter(filterRows);
-    } else if (matchedRightRowIds_.empty()) {
-      // Only a full join can have pending right-side misses to discard.
+    } else {
+      // Provisional rows can only be rejected by pairs in this output.
       return output;
     }
 
@@ -2041,8 +2060,8 @@ RowVectorPtr MergeJoin::applyFilter(const RowVectorPtr& output) {
         const bool passed = !decodedFilterResult_.isNullAt(i) &&
             decodedFilterResult_.valueAt<bool>(i);
 
-        if (passed && isFullJoin(joinType_) && filter_) {
-          matchedRightRowIds_.insert(rawRightRowIds_[i]);
+        if (rightTracker_) {
+          rightTracker_->processFilterResult(i, passed);
         }
 
         joinTracker_->processFilterResult(i, passed, onMiss, onMatch);
@@ -2051,8 +2070,7 @@ RowVectorPtr MergeJoin::applyFilter(const RowVectorPtr& output) {
         if (batch && batch->hasPassed(batch->outerRowIds[i])) {
           continue;
         }
-        if (rawIsProvisionalRightRow_ && rawIsProvisionalRightRow_[i] &&
-            matchedRightRowIds_.contains(rawRightRowIds_[i])) {
+        if (rightTracker_ && rightTracker_->hasPassed(rightTracker_->rows[i])) {
           continue;
         }
 
@@ -2171,7 +2189,6 @@ void MergeJoin::finishDrain() {
   leftMatch_.reset();
   resetRightMatch();
   provisionalRightOutputCursor_.reset();
-  matchedRightRowIds_.clear();
   if (joinTracker_.has_value()) {
     joinTracker_->reset();
     useBatchOrder_ = false;

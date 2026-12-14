@@ -531,14 +531,24 @@ six batch reads. Instead, the join matches both left rows against each
 right batch while it is in memory. This takes just three batch reads.
 
 The join normally processes one outer row at a time. If the inner side
-has spilled when output starts, inner joins and unfiltered joins can
-process one pair of batches at a time. Each outer batch (the left batch
-in the example) then needs just one read of each spilled inner batch.
-A semi join without a filter needs only one matching inner row.
+has spilled when output starts, the join processes one pair of batches
+at a time. Each outer batch (the left batch in the example) then needs
+at most one read of each spilled inner batch to find matches. A semi
+join without a filter needs only one matching inner row.
 
-Outer, semi and anti joins with a filter still process one outer row at a
-time. They rely on the matches for each row being consecutive to determine
-whether any match passed the filter.
+With a join filter, the first left row might find its only match in the
+last right batch. The join cannot declare that row unmatched after checking
+the first seven batches. Filtered outer, semi and anti joins keep a bitmap
+with one bit per row in the current outer batch. A passing match sets the
+row's bit, which stays set across output batches.
+
+A semi join emits each outer row on its first passing match. After filtering
+an output batch, it skips rows whose bits are set. If all rows in the outer
+batch have matched, it can skip the remaining inner batches entirely.
+
+Outer and anti joins wait until they have checked all inner batches before
+emitting unmatched outer rows. A full join with a filter also tracks matched
+right rows separately and scans the right batches again to emit unmatched ones.
 
 Sort merge join spilling is currently enabled only in tests.
 

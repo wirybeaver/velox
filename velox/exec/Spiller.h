@@ -215,6 +215,14 @@ class NoRowContainerSpiller : public SpillerBase {
       const SpillPartitionId& partitionId,
       const RowVectorPtr& spillVector);
 
+  /// Writes a non-empty batch and returns the end of its last page.
+  SpillFilePosition spillBatch(
+      const SpillPartitionId& id,
+      const RowVectorPtr& rows) {
+    spill(id, rows);
+    return state_.finishBatch(id);
+  }
+
   void setPartitionsSpilled(const SpillPartitionIdSet& ids) {
     for (const auto& id : ids) {
       state_.setPartitionSpilled(id);

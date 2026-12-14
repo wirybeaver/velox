@@ -159,7 +159,8 @@ std::unique_ptr<SpillReadFile> SpillReadFile::create(
     uint64_t bufferSize,
     memory::MemoryPool* pool,
     folly::Executor* readAheadExecutor,
-    exec::SpillStats* stats) {
+    exec::SpillStats* stats,
+    std::optional<common::Region> region) {
   return std::unique_ptr<SpillReadFile>(new SpillReadFile(
       fileInfo.id,
       fileInfo.path,
@@ -170,7 +171,8 @@ std::unique_ptr<SpillReadFile> SpillReadFile::create(
       fileInfo.compressionKind,
       pool,
       readAheadExecutor,
-      stats));
+      stats,
+      region));
 }
 
 SpillReadFile::SpillReadFile(
@@ -183,7 +185,8 @@ SpillReadFile::SpillReadFile(
     common::CompressionKind compressionKind,
     memory::MemoryPool* pool,
     folly::Executor* readAheadExecutor,
-    exec::SpillStats* stats)
+    exec::SpillStats* stats,
+    std::optional<common::Region> region)
     : serializer::SerializedPageFileReader(
           path,
           bufferSize,
@@ -197,7 +200,8 @@ SpillReadFile::SpillReadFile(
               /*_nullsFirst=*/true),
           pool,
           readAheadExecutor,
-          &stats->ioStats),
+          &stats->ioStats,
+          region),
       id_(id),
       path_(path),
       size_(size),

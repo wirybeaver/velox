@@ -42,15 +42,22 @@ FileInputStream::FileInputStream(
     std::unique_ptr<ReadFile>&& file,
     uint64_t bufferSize,
     memory::MemoryPool* pool,
-    folly::Executor* readAheadExecutor)
+    folly::Executor* readAheadExecutor,
+    std::optional<Region> region)
     : file_(std::move(file)),
-      fileSize_(file_->size()),
+      startOffset_(region ? region->offset : 0),
+      fileSize_(region ? region->length : file_->size()),
       bufferSize_(std::min(fileSize_, bufferSize)),
       pool_(pool),
       readAheadExecutor_(readAheadExecutor),
       readAheadEnabled_((bufferSize_ < fileSize_) && file_->hasPreadvAsync()) {
   VELOX_CHECK_NOT_NULL(pool_);
   VELOX_CHECK_GT(fileSize_, 0, "Empty FileInputStream");
+  if (region) {
+    const auto size = file_->size();
+    VELOX_CHECK_LE(startOffset_, size);
+    VELOX_CHECK_LE(fileSize_, size - startOffset_);
+  }
 
   buffers_.push_back(AlignedBuffer::allocate<char>(bufferSize_, pool_));
   if (readAheadEnabled_) {
@@ -91,7 +98,8 @@ void FileInputStream::readNextRange() {
       readBytes = readSize();
       VELOX_CHECK_LT(
           0, readBytes, "Read past end of FileInputStream {}", fileSize_);
-      file_->pread(fileOffset_, readBytes, buffer()->asMutable<char>());
+      file_->pread(
+          startOffset_ + fileOffset_, readBytes, buffer()->asMutable<char>());
     }
   }
 
@@ -236,7 +244,9 @@ void FileInputStream::maybeIssueReadahead() {
   std::vector<folly::Range<char*>> ranges;
   ranges.emplace_back(nextBuffer()->asMutable<char>(), size);
   auto source = std::make_shared<AsyncSource<ReadAheadResult>>(
-      [file = file_.get(), offset = fileOffset_, ranges = std::move(ranges)] {
+      [file = file_.get(),
+       offset = startOffset_ + fileOffset_,
+       ranges = std::move(ranges)] {
         // Install ownership before starting I/O so allocation or activation
         // failures cannot detach a read that still uses the stream's buffer.
         auto result = std::make_unique<ReadAheadResult>();

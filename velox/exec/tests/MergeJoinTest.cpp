@@ -757,8 +757,11 @@ TEST_F(MergeJoinTest, spillStringFilterReleasesInputBuffers) {
                         .spillDirectory(spillDirectory->getPath())
                         .config(core::QueryConfig::kSpillEnabled, true)
                         .assertEmptyResults();
-  const auto stats = toPlanStats(task->taskStats());
-  ASSERT_GT(stats.at(joinId).spilledBytes, 0);
+  const auto stats = PlanNodeStats::extract(task->taskStats(), joinId);
+  ASSERT_GT(stats.spilledBytes, 0);
+  // Batches spilled together share a file, but each is read independently.
+  ASSERT_LT(stats.spilledFiles, stats.spilledRows / kNumRows);
+  ASSERT_EQ(stats.customSum(Operator::kSpillReadBytes), stats.spilledBytes);
 }
 
 TEST_F(MergeJoinTest, someNulls) {

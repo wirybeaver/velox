@@ -515,14 +515,20 @@ right row with that key, so the join needs all eight batches for both rows.
 
 The rows buffered for the current key form the *match window*. To free
 memory, the join can spill whole batches from either side of the window.
-It writes each batch as is and keeps track of its spill files. The inputs
-are already sorted, so there is no need to sort or repartition the rows.
+The inputs are already sorted, so there is no need to sort or repartition
+the rows.
 
 Upstream operators allocate the batches, so the join adds their size to
 the reclaimable memory it reports to the memory arbitrator. During reclaim,
 the join keeps batches used by the current input or output in memory. If
 the key may continue on either side, the join also keeps the last batch on
 that side to compare keys with the next batch.
+
+Writing a separate file for each batch would create many small files.
+Instead, batches from the same side share files during each reclaim.
+The join ends a serialized page at each batch boundary and records the
+batch's start and end positions. It can then read just that batch, even
+if it spans multiple files.
 
 The join restores batches on demand in their original row order. It caches
 only the most recently restored batch on each side. Suppose three of the

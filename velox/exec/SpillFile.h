@@ -47,6 +47,12 @@ struct SpillFileInfo {
 
 using SpillFiles = std::vector<SpillFileInfo>;
 
+/// Position of a page boundary in a sequence of spill files.
+struct SpillFilePosition {
+  size_t fileIndex{0};
+  uint64_t offset{0};
+};
+
 /// Used to write the spilled data to a sequence of files for one partition. If
 /// data is sorted, each file is sorted. The globally sorted order is produced
 /// by merging the constituent files.
@@ -80,6 +86,13 @@ class SpillWriter : public serializer::SerializedPageFileWriter {
   ///
   /// NOTE: we don't allow write to a spill writer after finish
   SpillFiles finish();
+
+  /// Flushes the current page without closing the file. The next batch can
+  /// be restored independently starting at the returned position.
+  SpillFilePosition finishBatch() {
+    flush();
+    return {finishedFiles_.size(), currentFile_->size()};
+  }
 
   std::vector<std::string> testingSpilledFilePaths() const;
 
@@ -124,12 +137,14 @@ class SpillWriter : public serializer::SerializedPageFileWriter {
 /// rmdir() call.
 class SpillReadFile : public serializer::SerializedPageFileReader {
  public:
+  /// Reads the entire file or a range of complete pages within it.
   static std::unique_ptr<SpillReadFile> create(
       const SpillFileInfo& fileInfo,
       uint64_t bufferSize,
       memory::MemoryPool* pool,
       folly::Executor* readAheadExecutor,
-      exec::SpillStats* stats);
+      exec::SpillStats* stats,
+      std::optional<common::Region> region = std::nullopt);
 
   uint32_t id() const {
     return id_;
@@ -159,7 +174,8 @@ class SpillReadFile : public serializer::SerializedPageFileReader {
       common::CompressionKind compressionKind,
       memory::MemoryPool* pool,
       folly::Executor* readAheadExecutor,
-      exec::SpillStats* stats);
+      exec::SpillStats* stats,
+      std::optional<common::Region> region);
 
   // Records spill read stats at the end of read input.
   void updateFinalStats() override;

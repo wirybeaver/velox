@@ -341,16 +341,15 @@ class MergeJoin : public Operator {
   bool tryAddOutputRow(
       const RowVectorPtr& leftBatch,
       vector_size_t leftRow,
-      uint64_t leftBatchId,
       const RowVectorPtr& rightBatch,
       vector_size_t rightRow,
-      uint64_t rightBatchId);
+      size_t rightBatchIndex,
+      uint64_t outerRowId);
 
-  // Encodes a stable identity for a physical right-side row using the
-  // right-side batch id and the row index within that batch. This id is used
-  // to recognize when a provisional right-only row corresponds to a right row
-  // that already has a passing match.
-  uint64_t rightRowId(uint64_t rightBatchId, vector_size_t rightRowIndex) const;
+  // Encodes a stable identity for a row of a match batch using the batch id
+  // and the row index within that batch. Used to recognize rows that already
+  // have a passing match.
+  static uint64_t rowId(uint64_t batchId, vector_size_t rowIndex);
 
   struct ProvisionalRightOutputCursor {
     // Position to resume appending provisional right-only rows from when the
@@ -383,6 +382,16 @@ class MergeJoin : public Operator {
   // a restart position in provisionalRightOutputCursor_ and can be resumed on
   // the next getOutput() call.
   bool appendProvisionalRightRows();
+
+  // Writes left row 'leftRow' of the current output dictionaries and nulls for
+  // the right side at 'outputSize_'.
+  void addLeftRowWithNullRight(vector_size_t leftRow);
+
+  // Writes 'rightRow' of 'rightBatch' and nulls for the left side at
+  // 'outputSize_'.
+  void addRightRowWithNullLeft(
+      const RowVectorPtr& rightBatch,
+      vector_size_t rightRow);
 
   // If the right side projected columns in the current output vector happen to
   // span more than one vector from the right side, they cannot be simply
@@ -575,17 +584,12 @@ class MergeJoin : public Operator {
     // the corresponding left-side row. The caller must call addMatch or
     // addMiss method for each row of output in order, starting with the first
     // row.
-    void
-    addMatch(uint64_t batchId, vector_size_t row, vector_size_t outputIndex) {
+    void addMatch(uint64_t outerRowId, vector_size_t outputIndex) {
       matchingRows_.setValid(outputIndex, true);
-
-      if (lastBatchId_ != batchId || lastIndex_ != row) {
-        // New left-side row.
+      if (lastRowId_ != outerRowId) {
         ++lastLeftRowNumber_;
-        lastBatchId_ = batchId;
-        lastIndex_ = row;
+        lastRowId_ = outerRowId;
       }
-
       rawLeftRowNumbers_[outputIndex] = lastLeftRowNumber_;
     }
 
@@ -608,8 +612,7 @@ class MergeJoin : public Operator {
 
     // Starts a new block of tracked rows after a miss or a new input batch.
     void resetLastRow() {
-      lastBatchId_ = 0;
-      lastIndex_ = -1;
+      lastRowId_ = kNoOuterRow;
     }
 
     // Called for each row that the filter was evaluated on, in order, starting
@@ -643,7 +646,7 @@ class MergeJoin : public Operator {
 
     // Tests whether the resume cursor continues the last tracked outer row.
     bool isLastMatch(uint64_t batchId, vector_size_t row) const {
-      return lastBatchId_ == batchId && lastIndex_ == row;
+      return lastRowId_ == rowId(batchId, row);
     }
 
     // Called when all rows from the current output batch are processed and the
@@ -667,10 +670,8 @@ class MergeJoin : public Operator {
     // keys. Used in filter evaluation.
     SelectivityVector matchingRows_;
 
-    // Stable batch identity and index of the last added row. Re-reading a
-    // spilled batch must not start a new block of matches for the same row.
-    uint64_t lastBatchId_{0};
-    vector_size_t lastIndex_{-1};
+    static constexpr uint64_t kNoOuterRow{UINT64_MAX};
+    uint64_t lastRowId_{kNoOuterRow};
 
     // Synthetic numbers used to uniquely identify a left-side row. We cannot
     // use row number from the left-side vector because a given batch of output
